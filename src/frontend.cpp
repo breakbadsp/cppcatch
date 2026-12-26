@@ -225,7 +225,7 @@ Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slo
       "unknown", "constant",   "null",   "allocate", "realloc",     "local", "copy",   "move",
       "borrow",  "offset",     "use",    "release",  "destroy",     "drop",  "reset",  "detach",
       "swap",    "escape",     "opaque", "call",     "branch",      "jump",  "return", "test",
-      "add",     "end-object", "gap",    "field",    "copy-fields", "bind",  "store"};
+      "add",     "end-object", "gap",    "field",    "copy-fields", "bind",  "store",  "load"};
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -656,7 +656,13 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
   if (opcode == BO_Assign)
   {
     const auto right = ExprSlot(rhs);
-    const auto left = ExprSlot(lhs);
+    const auto *indirect = dyn_cast<UnaryOperator>(Strip(lhs));
+    const bool dereference = indirect && indirect->getOpcode() == UO_Deref;
+    const auto left = dereference ? ExprSlot(indirect->getSubExpr()) : ExprSlot(lhs);
+    if (dereference)
+    {
+      Emit(Op::Use, at, 0, left);
+    }
     if (isa<DeclRefExpr, MemberExpr>(Strip(lhs)) && !references_.contains(left))
     {
       Assign(left, right, rhs, Classify(lhs->getType()), at);
@@ -830,6 +836,13 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     const auto value = ExprSlot(unary->getSubExpr());
     if (opcode == UO_Deref)
     {
+      if (!p_bind && unary->getType()->isPointerType())
+      {
+        Emit(Op::Use, at, 0, value);
+        const auto loaded = Fresh();
+        Emit(Op::Load, at, loaded, value);
+        return loaded;
+      }
       return Use(value, at, p_bind);
     }
     if (opcode == UO_LNot)

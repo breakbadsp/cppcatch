@@ -1013,3 +1013,21 @@ void KnownStore()
   *pp = new int;
   delete p;
 } // ok
+int *LoadAddress()
+{
+  int *p = new int{5};
+  int **ptr = &p;
+  return *ptr;
+} // ok
+int StaleLoad()
+{
+  int *p = new int{5};
+  int **ptr = &p;
+  auto q = *ptr;
+  delete p;
+  return *q;
+} // CC001
+int *UnknownLoad(int **ptr)
+{
+  return *ptr;
+} // partial:indirect load

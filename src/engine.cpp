@@ -464,6 +464,20 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       p_state.memory_[a.target_].binding_ = right;
     }
     break;
+  case Op::Load:
+  {
+    const auto &block = p_state.memory_[a.target_];
+    if (block.binding_ && !a.offset_ && !block.unknown_)
+    {
+      slots[out] = Borrow(slots[block.binding_]);
+    }
+    else
+    {
+      slots[out] = {};
+      Gap("indirect load");
+    }
+    break;
+  }
   case Op::Store:
   {
     const auto binding = p_state.memory_[a.target_].binding_;

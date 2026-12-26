@@ -65,7 +65,8 @@ enum class Op
   Field,
   CopyFields,
   Bind,
-  Store
+  Store,
+  Load
 };
 struct Instruction
 {
