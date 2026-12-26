@@ -13,6 +13,6 @@ cmake --build build/core --target ownership_test
 ctest --test-dir build/core -R ownership --output-on-failure
 ```
 
-At commit 2c4be3e, `tests/ownership.cpp` exercises `Engine::SetOwner`, `Drop`, `Free` and `Execute` in `src/engine.cpp` via `src/ir.hpp`. It exhausts all 7,776 sequences of five reset, copy or move operations targeting either of two slots, starting with a single shared group held in slot 1. The check compares a subsequent borrow read against independent Boolean occupancy. It does not cover external holders, calls or AST lowering.
+At commit 4b0b512, `tests/ownership.cpp` exercises `Engine::SetOwner`, `Drop`, `Free` and `Execute` in `src/engine.cpp` via `src/ir.hpp`. It exhausts all 7,776 sequences of five reset, copy or move operations targeting either of two slots, starting with a single shared group held in slot 1. The check compares a subsequent borrow read against independent Boolean occupancy. It does not cover external holders, calls or AST lowering.
 
 Read a failed sequence as five base-six digits, least significant first, padded with zeroes. Digits 0 and 1 reset the first and second slot respectively. Digits 2 and 3 copy the other slot into that destination, 4 and 5 move it. Reproduce the occupancy by hand before changing either the expectation or the engine. A scratch mutation ignoring surviving holders in Drop failed at sequence 3. Only move the sync commit after confirming these rules match the new code, the healthy test passes and a broken variant fails.
