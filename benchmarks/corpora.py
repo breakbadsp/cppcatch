@@ -48,9 +48,9 @@ def fixture_labels(path):
     return tuple(labels)
 
 
-def fixtures():
-    source = ROOT / "tests/cases.cpp"
-    yield Case("fixtures", source.name, source, labels=fixture_labels(source))
+def fixtures(group="fixtures"):
+    source = ROOT / "tests" / ("cases.cpp" if group == "fixtures" else "extensions.cpp")
+    yield Case(group, source.name, source, labels=fixture_labels(source))
 
 
 def juliet(archive, directory):

@@ -1,11 +1,12 @@
 # Measuring CppCatch
 
-Use Python 3.11 or later. The default `fixtures` suite is offline. The benchmark
+Use Python 3.11 or later. The default `fixtures` suite and the optional `extensions` suite are offline. The benchmark
 runs only the analyzer, never the programs it reads. Use trusted repositories
 and compilation databases. Reports include paths and source locations.
 
 ```sh
 curl -fL https://samate.nist.gov/SARD/downloads/test-suites/2017-10-01-juliet-test-suite-for-c-cplusplus-v1-3.zip -o build/juliet.zip
+python3 benchmarks/run.py --suite extensions --gate --output build/extensions.json
 python3 benchmarks/run.py --suite fixtures juliet --output build/baseline.json
 # After rebuilding the analyzer
 python3 benchmarks/run.py --suite fixtures juliet --baseline build/baseline.json --output build/current.json
@@ -46,4 +47,5 @@ Tool failures, nondeterminism, missing labels, incorrect gap reasons and
 regressions against a supplied baseline return nonzero. Inspect `changes`
 for per-function coverage losses and changed labels. `--gate` additionally
 requires at least two repetitions, 80% complete coverage per group and,
-where labelled, 95% precision and 90% recall. These are provisional targets.
+where labelled, 95% precision and 90% recall. Each group records any
+`unmet_targets` even without this flag. These are provisional targets.

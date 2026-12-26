@@ -45,6 +45,22 @@ class Benchmark(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare({"units": [bad]}, {"units": [old]})
 
+    def test_partial_finding(self):
+        self.case.labels = ((9, 12, "partial:opaque call+CC001", "gap"),)
+        hit = self.run_tool(self.result([(10, "CC001")]))
+        self.assertEqual(summary([hit])["rules"]["CC001"]["tp"], 1)
+        miss = self.run_tool(self.result([]))
+        self.assertEqual(summary([miss])["counts"]["wrong_gap"], 1)
+        self.assertEqual(summary([miss])["recall"], 0)
+
+    def test_missing_specialization(self):
+        self.data["functions"].append(self.data["functions"][0])
+        before = self.run_tool(self.result([]))
+        self.data["functions"].pop()
+        after = self.run_tool(self.result([]))
+        changes = compare({"units": [after]}, {"units": [before]})
+        self.assertTrue(changes[0]["regression"])
+
     def test_target_scope(self):
         self.case.target = "CC003"
         row = self.run_tool(self.result([(2, "CC003"), (3, "CC001"), (6, "CC003"), (13, "CC005")]))

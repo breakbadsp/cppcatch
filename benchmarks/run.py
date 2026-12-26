@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def invoke(binary, case, timeout):
         return {"error": error, "code": code, "detail": process.stderr[:1200]}
     try:
         data = json.loads(process.stdout)
-        if data["parse_error"] or bool(data["findings"]) != bool(code):
+        if data["parse_error"] is not False or bool(data["findings"]) != bool(code):
             raise ValueError("inconsistent result and exit status")
         if not isinstance(data["functions"], list) or not isinstance(data["findings"], list):
             raise ValueError("invalid report lists")
@@ -47,7 +48,7 @@ def invoke(binary, case, timeout):
                 raise ValueError("inconsistent coverage and reasons")
         for bug in data["findings"]:
             location(bug)
-            if not isinstance(bug["rule"], str):
+            if not re.fullmatch(r"CC00[1-8]", bug["rule"]):
                 raise ValueError("invalid rule")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"error": "malformed", "detail": str(exc)}
@@ -74,13 +75,16 @@ def score(case, report):
                     observed.append(bug["rule"])
         label = dict(line=start, name=name, want=want, status=status, observed=observed,
                      incidental=incidental)
+        rule = want
         if ":" in want:
             outcome, reason = want.split(":", 1)
-            label["gap_ok"] = status == outcome and fn["reasons"] == [reason] and not observed
-        else:
-            hit = int(want in observed)
-            label.update(tp=hit, fp=len(observed)-hit, fn=int(want != "ok")-hit,
-                         tn=int(want == "ok" and status == "complete" and not observed))
+            reason, _, rule = reason.partition("+")
+            label["gap_ok"] = (status == outcome and fn["reasons"] == [reason]
+                               and observed == ([rule] if rule else []))
+        if rule:
+            hit = int(rule in observed)
+            label.update(tp=hit, fp=len(observed)-hit, fn=int(rule != "ok")-hit,
+                         tn=int(rule == "ok" and status == "complete" and not observed))
         labels.append(label)
     return labels, len(report["findings"])-len(seen)
 
@@ -135,10 +139,11 @@ def summary(rows):
             counts["incidental"] += len(label["incidental"])
             if "gap_ok" in label:
                 counts["wrong_gap"] += int(not label["gap_ok"])
+            if "tp" not in label:
                 continue
             for key in ("tp", "fp", "fn", "tn"):
                 counts[key] += label[key]
-            expected = label["want"]
+            expected = label["want"].split("+")[-1]
             if expected != "ok":
                 rules[expected]["tp" if label["tp"] else "fn"] += 1
             observed = label["observed"].copy()
@@ -158,15 +163,24 @@ def summary(rows):
 
 def compare(current, previous):
     def indexed(report):
-        return {(r["group"], r["name"]): r for r in report["units"]}
+        rows = {(r["group"], r["name"]): r for r in report["units"]}
+        if len(rows) != len(report["units"]):
+            raise ValueError("duplicate corpus entries")
+        return rows
     now, old = indexed(current), indexed(previous)
     if not now or now.keys() != old.keys():
         raise ValueError("benchmark corpus changed")
     changes = []
     rank = {None: -1, "skipped": 0, "partial": 1, "complete": 2}
     for key, row in now.items():
-        a, b = old[key]["labels"], row["labels"]
-        identity = lambda labels: [(l["line"], l["want"], l["name"]) for l in labels]
+        before = old[key]
+        if any(row[k] != before[k] for k in ("revision", "sha256", "flags")):
+            raise ValueError(f"inputs changed for {key}")
+        a, b = before["labels"], row["labels"]
+
+        def identity(labels):
+            return [(label["line"], label["want"], label["name"]) for label in labels]
+
         if identity(a) != identity(b):
             raise ValueError(f"labels changed for {key}")
         for x, y in zip(a, b):
@@ -174,20 +188,20 @@ def compare(current, previous):
                 worse = y.get("fp", 0) > x.get("fp", 0) or y.get("fn", 0) > x.get("fn", 0)
                 changes.append(dict(unit=key, label=x["name"], before=x["observed"],
                                     after=y["observed"], regression=worse))
-    for key, row in now.items():
-        before = old[key]
-        if any(row[k] != before[k] for k in ("revision", "sha256", "flags")):
-            raise ValueError(f"inputs changed for {key}")
+
         def outcomes(unit):
             values = {}
             for f in unit.get("report", {}).get("functions", []):
-                _, line, column = location(f)
-                values[f"{f['name']}@{line}:{column}"] = (f["status"], f["reasons"])
+                name = f"{f['name']}@{f['at']}"
+                values.setdefault(name, []).append((f["status"], f["reasons"]))
             return values
         a, b = outcomes(before), outcomes(row)
         for name in sorted(a.keys() | b.keys()):
             if a.get(name) != b.get(name):
-                worse = rank[a.get(name, (None,))[0]] > rank[b.get(name, (None,))[0]]
+                counts_before = sorted(rank[status] for status, _ in a.get(name, []))
+                counts_after = sorted(rank[status] for status, _ in b.get(name, []))
+                worse = len(counts_before) > len(counts_after) or any(
+                    x > y for x, y in zip(reversed(counts_before), reversed(counts_after)))
                 changes.append(dict(unit=key, function=name, before=a.get(name), after=b.get(name),
                                     regression=worse))
     return changes
@@ -211,7 +225,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build/cppcatch")
     parser.add_argument("--output", type=Path, default=ROOT / "build/benchmark.json")
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("--suite", nargs="+", choices=["fixtures", "juliet", "projects", "history", "database", "compatibility"],
+    parser.add_argument("--suite", nargs="+", choices=["fixtures", "extensions", "juliet", "projects", "history", "database", "compatibility"],
                         default=["fixtures"])
     parser.add_argument("--root", type=Path, default=Path.home() / "src")
     parser.add_argument("--juliet", type=Path, default=ROOT / "build/juliet.zip")
@@ -220,13 +234,17 @@ def main():
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--gate", action="store_true", help="require all provisional targets")
     args = parser.parse_args()
+    if args.gate and args.repeat < 2:
+        parser.error("--gate requires at least two repetitions")
     if args.repeat < 1 or args.timeout < 1:
         parser.error("repeat and timeout must be positive")
     if args.baseline and args.baseline.resolve() == args.output.resolve():
         parser.error("use a separate output for comparison")
+    binary_hash = digest(args.binary)
     rows = []
     with tempfile.TemporaryDirectory() as work:
-        sources = {"fixtures": fixtures, "juliet": lambda: juliet(args.juliet, Path(work)/"juliet"),
+        sources = {"fixtures": fixtures, "extensions": lambda: fixtures("extensions"),
+                   "juliet": lambda: juliet(args.juliet, Path(work)/"juliet"),
                    "projects": lambda: projects(args.root.resolve()),
                    "compatibility": lambda: compatibility(args.root.resolve()),
                    "history": lambda: history(args.root.resolve(), Path(work)),
@@ -241,11 +259,11 @@ def main():
                 raise ValueError(f"empty corpus: {suite}")
     groups = {group: summary([r for r in rows if r["group"] == group])
               for group in sorted({r["group"] for r in rows})}
-    report = {"format": 1, "binary": digest(args.binary), "repeat": args.repeat,
+    if binary_hash != digest(args.binary):
+        raise ValueError("analyzer binary changed while benchmarking")
+    report = {"format": 1, "binary": binary_hash, "repeat": args.repeat,
               "groups": groups, "units": rows, "targets": TARGETS}
     previous = json.loads(args.baseline.read_text()) if args.baseline else None
-    if args.gate and args.repeat < 2:
-        parser.error("--gate requires at least two repetitions")
     if previous is not None:
         report["changes"] = compare(report, previous)
     regressions = sum(change["regression"] for change in report.get("changes", []))
@@ -253,6 +271,7 @@ def main():
     if previous:
         print(len(report["changes"]), "changes,", regressions, "regressions")
     for name, group in groups.items():
+        group["unmet_targets"] = []
         metrics = []
         for key, minimum in TARGETS.items():
             value = group[key]
@@ -260,9 +279,10 @@ def main():
             if previous:
                 display = percent(previous["groups"][name][key]) + " -> " + display
             metrics.append(f"{key} {display}")
-            labelled = name in {"fixtures", "juliet", "history"}
-            if args.gate and (key == "coverage" or labelled) and (value is None or value < minimum):
-                failed = True
+            labelled = name in {"fixtures", "extensions", "juliet", "history"}
+            if (key == "coverage" or labelled) and (value is None or value < minimum):
+                group["unmet_targets"].append(key)
+                failed |= args.gate
         if group["errors"] or group["counts"].get("wrong_gap"):
             failed = True
         print(name, group["functions"], "functions,", ", ".join(metrics))
