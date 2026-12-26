@@ -32,8 +32,10 @@ python3 benchmarks/run.py --suite compatibility --root ~/src --output build/comp
 Coverage is complete functions divided by all reported functions, including
 partial and skipped functions. A failed unit contributes no coverage verdict.
 Check unit errors separately. Missing positive findings count as misses.
-An inconclusive safe control earns no true negative. Each positive can earn
-one hit. Additional in-scope findings count as false positives. Precision is
+For a label shared by multiple specializations, the least complete result
+determines coverage for the label. An inconclusive safe control earns no
+true negative. Unexpected warnings on gap-only labels count as false positives.
+Each positive can earn one hit. Additional in-scope findings count as false positives. Precision is
 hits divided by hits plus false positives. Recall is hits divided by expected
 positives. A zero denominator is unavailable. Reasons can overlap.
 

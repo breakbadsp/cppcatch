@@ -61,6 +61,28 @@ class Benchmark(unittest.TestCase):
         changes = compare({"units": [after]}, {"units": [before]})
         self.assertTrue(changes[0]["regression"])
 
+    def test_unexpected_gap_warning(self):
+        before = self.run_tool(self.result([(2, "CC003")]))
+        after = self.run_tool(self.result([(2, "CC003"), (10, "CC001")]))
+        group = summary([after])
+        self.assertEqual(group["counts"]["wrong_gap"], 1)
+        self.assertEqual(group["rules"]["CC001"]["fp"], 1)
+        self.assertEqual(group["precision"], 0.5)
+        changes = compare({"units": [after]}, {"units": [before]})
+        self.assertTrue(changes[0]["regression"])
+
+    def test_mixed_specializations(self):
+        good = self.data["functions"][1]
+        self.data["functions"].insert(0, dict(good, status="partial", reasons=["gap"]))
+        before = self.run_tool(self.result([]))
+        self.data["functions"][0].update(status="skipped", reasons=["limit"])
+        self.data["functions"].append(good)
+        after = self.run_tool(self.result([]))
+        self.assertEqual(after["labels"][1]["status"], "skipped")
+        self.assertEqual(summary([after])["counts"]["tn"], 0)
+        changes = compare({"units": [after]}, {"units": [before]})
+        self.assertTrue(changes[0]["regression"])
+
     def test_target_scope(self):
         self.case.target = "CC003"
         row = self.run_tool(self.result([(2, "CC003"), (3, "CC001"), (6, "CC003"), (13, "CC005")]))

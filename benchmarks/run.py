@@ -12,6 +12,7 @@ import time
 
 from corpora import Case, ROOT, compatibility, digest, fixtures, history, juliet, projects
 
+COVERAGE_RANK = {"skipped": 0, "partial": 1, "complete": 2}
 TARGETS = {"coverage": 0.80, "precision": 0.95, "recall": 0.90}
 
 
@@ -57,12 +58,17 @@ def invoke(binary, case, timeout):
 
 def score(case, report):
     """Match by source extent. Never infer accuracy from the absence of output."""
-    functions = {location(f)[1]: f for f in report["functions"] if location(f)[0] == case.source}
+    functions = defaultdict(list)
+    for function in report["functions"]:
+        file, line, _ = location(function)
+        if file == case.source:
+            functions[line].append(function)
     labels = []
     seen = set()
     for start, end, want, name in case.labels:
-        fn = functions.get(start)
-        status = fn["status"] if fn else "missing"
+        # A single source label can cover multiple template specializations.
+        matches = functions[start]
+        status = min((f["status"] for f in matches), key=COVERAGE_RANK.get, default="missing")
         observed = []
         incidental = []
         for i, bug in enumerate(report["findings"]):
@@ -79,12 +85,12 @@ def score(case, report):
         if ":" in want:
             outcome, reason = want.split(":", 1)
             reason, _, rule = reason.partition("+")
-            label["gap_ok"] = (status == outcome and fn["reasons"] == [reason]
-                               and observed == ([rule] if rule else []))
-        if rule:
-            hit = int(rule in observed)
-            label.update(tp=hit, fp=len(observed)-hit, fn=int(rule != "ok")-hit,
-                         tn=int(rule == "ok" and status == "complete" and not observed))
+            label["gap_ok"] = (bool(matches) and observed == ([rule] if rule else [])
+                               and all(f["status"] == outcome and f["reasons"] == [reason]
+                                       for f in matches))
+        hit = int(rule in observed)
+        label.update(tp=hit, fp=len(observed)-hit, fn=int(rule not in ("", "ok"))-hit,
+                     tn=int(rule == "ok" and status == "complete" and not observed))
         labels.append(label)
     return labels, len(report["findings"])-len(seen)
 
@@ -139,12 +145,12 @@ def summary(rows):
             counts["incidental"] += len(label["incidental"])
             if "gap_ok" in label:
                 counts["wrong_gap"] += int(not label["gap_ok"])
-            if "tp" not in label:
-                continue
             for key in ("tp", "fp", "fn", "tn"):
                 counts[key] += label[key]
-            expected = label["want"].split("+")[-1]
-            if expected != "ok":
+            expected = label["want"]
+            if "gap_ok" in label:
+                expected = expected.partition("+")[2]
+            if expected and expected != "ok":
                 rules[expected]["tp" if label["tp"] else "fn"] += 1
             observed = label["observed"].copy()
             if label["tp"]:
@@ -171,7 +177,6 @@ def compare(current, previous):
     if not now or now.keys() != old.keys():
         raise ValueError("benchmark corpus changed")
     changes = []
-    rank = {None: -1, "skipped": 0, "partial": 1, "complete": 2}
     for key, row in now.items():
         before = old[key]
         if any(row[k] != before[k] for k in ("revision", "sha256", "flags")):
@@ -184,8 +189,9 @@ def compare(current, previous):
         if identity(a) != identity(b):
             raise ValueError(f"labels changed for {key}")
         for x, y in zip(a, b):
-            if x["observed"] != y["observed"]:
-                worse = y.get("fp", 0) > x.get("fp", 0) or y.get("fn", 0) > x.get("fn", 0)
+            if x["observed"] != y["observed"] or x.get("gap_ok") != y.get("gap_ok"):
+                worse = (y["fp"] > x.get("fp", 0) or y["fn"] > x.get("fn", 0)
+                         or (x.get("gap_ok", False) and not y.get("gap_ok")))
                 changes.append(dict(unit=key, label=x["name"], before=x["observed"],
                                     after=y["observed"], regression=worse))
 
@@ -198,10 +204,11 @@ def compare(current, previous):
         a, b = outcomes(before), outcomes(row)
         for name in sorted(a.keys() | b.keys()):
             if a.get(name) != b.get(name):
-                counts_before = sorted(rank[status] for status, _ in a.get(name, []))
-                counts_after = sorted(rank[status] for status, _ in b.get(name, []))
-                worse = len(counts_before) > len(counts_after) or any(
-                    x > y for x, y in zip(reversed(counts_before), reversed(counts_after)))
+                counts_before = sorted(COVERAGE_RANK[status] for status, _ in a.get(name, []))
+                counts_after = sorted(COVERAGE_RANK[status] for status, _ in b.get(name, []))
+                # Additional complete instantiations cannot mask a loss at the low end.
+                worse = (len(counts_before) > len(counts_after)
+                         or any(x > y for x, y in zip(counts_before, counts_after)))
                 changes.append(dict(unit=key, function=name, before=a.get(name), after=b.get(name),
                                     regression=worse))
     return changes
