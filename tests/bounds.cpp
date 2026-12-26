@@ -201,3 +201,37 @@ void NonzeroCase(int key)
     delete p;
   }
 } // ok
+void NarrowedIndex()
+{
+  char values[2]{};
+  values[static_cast<unsigned char>(256)] = 1;
+} // ok
+void NarrowedVariable()
+{
+  int n = 256;
+  auto count = static_cast<unsigned char>(n);
+  char values[2]{};
+  values[count] = 1;
+} // ok
+void NarrowedOffset()
+{
+  char values[2]{};
+  auto *p = values + static_cast<unsigned char>(256);
+  *p = 1;
+} // ok
+void NarrowedCondition()
+{
+  char values[2]{};
+  if (static_cast<unsigned char>(256) == 0)
+  {
+    return;
+  }
+  values[2] = 1;
+} // ok
+void NarrowedOutside()
+{
+  int n = 258;
+  auto count = static_cast<unsigned char>(n);
+  char values[2]{};
+  values[count] = 1;
+} // CC009

@@ -72,7 +72,8 @@ enum class Op
   IndirectOwner,
   Terminate,
   StackAllocate,
-  Multiply
+  Multiply,
+  Convert
 };
 struct Instruction
 {

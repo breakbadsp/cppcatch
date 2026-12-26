@@ -647,6 +647,33 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     Allocate(p_state, p_op, out, a);
     frame.stack_blocks_.push_back(slots[out].target_);
     break;
+  case Op::Convert:
+  {
+    const auto bits = p_op.number_;
+    if (!a.integer_)
+    {
+      slots[out] = p_op.text_ == "bool" ? a : Value{};
+    }
+    else if (p_op.text_ == "bool")
+    {
+      slots[out] = Value{.integer_ = *a.integer_ != 0};
+    }
+    else if (bits > 0 && bits < 63)
+    {
+      const auto modulus = std::int64_t{1} << bits;
+      auto result = *a.integer_ & (modulus - 1);
+      if (p_op.text_ == "signed" && result >= modulus / 2)
+      {
+        result -= modulus;
+      }
+      slots[out] = Value{.integer_ = result};
+    }
+    else
+    {
+      slots[out] = (p_op.text_ == "unsigned" && *a.integer_ < 0) ? Value{} : a;
+    }
+    break;
+  }
   case Op::Multiply:
   {
     const auto b = slots[right].integer_;

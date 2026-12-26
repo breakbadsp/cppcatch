@@ -14,6 +14,7 @@
 #include <limits>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
+#include <optional>
 #include <utility>
 
 namespace cppcatch
@@ -92,14 +93,16 @@ Family Deleter(QualType p_type)
   }
   return Family::Scalar;
 }
-ExprPtr Strip(ExprPtr p_expr)
+ExprPtr Strip(ExprPtr p_expr, bool p_keep_integer_cast = false)
 {
   for (int i = 0; p_expr && i < 64; ++i)
   {
     p_expr = p_expr->IgnoreParens();
     if (const auto *cast = dyn_cast<CastExpr>(p_expr))
     {
-      if (cast->getCastKind() == CK_PointerToIntegral)
+      if (cast->getCastKind() == CK_PointerToIntegral ||
+          (p_keep_integer_cast &&
+           (cast->getCastKind() == CK_IntegralCast || cast->getCastKind() == CK_IntegralToBoolean)))
       {
         break;
       }
@@ -213,6 +216,7 @@ private:
   void LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post,
                 StmtPtr p_decl = nullptr);
   void Declare(const VarDecl &p_decl);
+  [[nodiscard]] std::optional<int> Literal(ExprPtr p_expr) const;
   Slot ExprSlot(ExprPtr p_expr, bool p_bind = false);
   Slot LowerCall(const CallExpr &p_call, bool p_bind);
   Slot Construct(const CXXConstructExpr &p_ctor);
@@ -247,14 +251,14 @@ int Lower::Id(const FunctionDecl &p_decl)
 Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slot p_b)
 {
   static constexpr std::string_view kNames[] = {
-      "unknown", "constant",   "null",          "allocate",       "realloc",     "local",
-      "copy",    "move",       "borrow",        "offset",         "use",         "release",
-      "destroy", "drop",       "reset",         "detach",         "swap",        "escape",
-      "opaque",  "call",       "branch",        "jump",           "return",      "test",
-      "add",     "end-object", "gap",           "field",          "copy-fields", "bind",
-      "store",   "load",       "field-address", "indirect-owner", "terminate",   "stack-allocate",
-      "multiply"};
-  static_assert(std::size(kNames) == std::to_underlying(Op::Multiply) + 1);
+      "unknown",  "constant",   "null",          "allocate",       "realloc",     "local",
+      "copy",     "move",       "borrow",        "offset",         "use",         "release",
+      "destroy",  "drop",       "reset",         "detach",         "swap",        "escape",
+      "opaque",   "call",       "branch",        "jump",           "return",      "test",
+      "add",      "end-object", "gap",           "field",          "copy-fields", "bind",
+      "store",    "load",       "field-address", "indirect-owner", "terminate",   "stack-allocate",
+      "multiply", "convert"};
+  static_assert(std::size(kNames) == std::to_underlying(Op::Convert) + 1);
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -1011,6 +1015,28 @@ void Lower::Body(StmtPtr p_stmt)
     Gap(at, p_stmt->getStmtClassName());
   }
 }
+std::optional<int> Lower::Literal(ExprPtr p_expr) const
+{
+  const auto *inner = Strip(p_expr);
+  if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(inner) ||
+      (p_expr->getType()->isPointerType() && isa<IntegerLiteral>(inner) &&
+       cast<IntegerLiteral>(inner)->getValue().isZero()))
+  {
+    return 0;
+  }
+  if (!isa<IntegerLiteral>(inner) || !p_expr->getType()->isIntegerType())
+  {
+    return std::nullopt;
+  }
+  // Ask for the typed literal, including conversions, before choosing an immediate.
+  const auto value = p_expr->getIntegerConstantExpr(*context_);
+  if (!value || !value->isRepresentableByInt64() || value->getExtValue() < -INT_MAX ||
+      value->getExtValue() > INT_MAX)
+  {
+    return std::nullopt;
+  }
+  return static_cast<int>(value->getExtValue());
+}
 Slot Lower::Binary(const BinaryOperator &p_expr)
 {
   const auto at = p_expr.getOperatorLoc();
@@ -1063,14 +1089,12 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     Gap(at, "three-way comparison", false);
     return Unknown(at);
   }
-  if (p_expr.isComparisonOp() &&
-      isa<IntegerLiteral, CXXNullPtrLiteralExpr, GNUNullExpr>(Strip(lhs)))
+  if (const auto value = Literal(lhs); value && p_expr.isComparisonOp())
   {
-    const auto *value = dyn_cast<IntegerLiteral>(Strip(lhs));
     const auto input = ExprSlot(rhs);
     const auto out = Fresh();
     auto &op = Emit(Op::Test, at, out, input);
-    op.number_ = value ? static_cast<int>(value->getValue().getLimitedValue(INT_MAX)) : 0;
+    op.number_ = *value;
     op.text_ = BinaryOperator::getOpcodeStr(BinaryOperator::reverseComparisonOp(opcode)).str();
     return out;
   }
@@ -1088,13 +1112,12 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
   {
     return ExprSlot(rhs);
   }
-  const auto *literal = dyn_cast<IntegerLiteral>(Strip(rhs));
-  const bool null = isa<CXXNullPtrLiteralExpr, GNUNullExpr>(Strip(rhs));
-  if ((literal || null) && p_expr.isComparisonOp())
+  const auto literal = Literal(rhs);
+  if (literal && p_expr.isComparisonOp())
   {
     const auto out = Fresh();
     auto &op = Emit(Op::Test, at, out, left);
-    op.number_ = literal ? static_cast<int>(literal->getValue().getLimitedValue(INT_MAX)) : 0;
+    op.number_ = *literal;
     op.text_ = p_expr.getOpcodeStr().str();
     return out;
   }
@@ -1107,8 +1130,7 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     {
       op.bytes_ = Bytes(lhs->getType()->getPointeeType());
     }
-    op.number_ = static_cast<int>(literal->getValue().getLimitedValue(INT_MAX)) *
-                 (opcode == BO_Add ? 1 : -1);
+    op.number_ = *literal * (opcode == BO_Add ? 1 : -1);
     return out;
   }
   ExprSlot(rhs);
@@ -1131,7 +1153,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     failed_ = true;
     return 0;
   }
-  const auto *expr = Strip(p_expr);
+  const auto *expr = Strip(p_expr, true);
   if (!expr)
   {
     Gap(p_expr->getExprLoc(), "missing expression");
@@ -1144,6 +1166,35 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     ExprSlot(cast->getSubExpr());
     Gap(at, "pointer converted to integer");
     return Unknown(at);
+  }
+  if (const auto *conversion = dyn_cast<CastExpr>(expr);
+      conversion && (conversion->getCastKind() == CK_IntegralCast ||
+                     conversion->getCastKind() == CK_IntegralToBoolean))
+  {
+    if (const auto value = Literal(expr))
+    {
+      const auto out = Fresh();
+      Emit(Op::Constant, at, out).number_ = *value;
+      return out;
+    }
+    const auto input = ExprSlot(conversion->getSubExpr());
+    const auto type = conversion->getType();
+    const auto from = conversion->getSubExpr()->getType();
+    const auto bits = context_->getIntWidth(type);
+    if (from->isIntegralOrEnumerationType() && !type->isBooleanType() &&
+        bits >= context_->getIntWidth(from) &&
+        (type->isSignedIntegerOrEnumerationType() == from->isSignedIntegerOrEnumerationType() ||
+         (bits > context_->getIntWidth(from) && type->isSignedIntegerOrEnumerationType())))
+    {
+      return input;
+    }
+    const auto out = Fresh();
+    auto &op = Emit(Op::Convert, at, out, input);
+    op.number_ = static_cast<int>(bits);
+    op.text_ = type->isBooleanType()                      ? "bool"
+               : type->isSignedIntegerOrEnumerationType() ? "signed"
+                                                          : "unsigned";
+    return out;
   }
   if (const auto *trait = dyn_cast<UnaryExprOrTypeTraitExpr>(expr);
       trait && trait->getKind() == UETT_SizeOf)
@@ -1356,12 +1407,12 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     const auto position = ExprSlot(index->getIdx());
     if (p_bind)
     {
-      if (const auto *num = dyn_cast<IntegerLiteral>(Strip(index->getIdx())))
+      if (const auto num = Literal(index->getIdx()))
       {
         const auto out = Fresh();
         auto &op = Emit(Op::Offset, at, out, base);
         op.bytes_ = Bytes(index->getType());
-        op.number_ = static_cast<int>(num->getValue().getLimitedValue(INT_MAX));
+        op.number_ = *num;
         base = out;
       }
       else
@@ -1427,9 +1478,12 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
   }
   if (const auto *num = dyn_cast<IntegerLiteral>(expr))
   {
+    if (num->getValue().getActiveBits() > 31)
+    {
+      return Unknown(at);
+    }
     const auto out = Fresh();
-    Emit(Op::Constant, at, out).number_ =
-        static_cast<int>(num->getValue().getLimitedValue(INT_MAX));
+    Emit(Op::Constant, at, out).number_ = static_cast<int>(num->getValue().getLimitedValue());
     return out;
   }
   if (const auto *boolean = dyn_cast<CXXBoolLiteralExpr>(expr))
