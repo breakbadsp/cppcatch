@@ -12,7 +12,7 @@ namespace
 {
 constexpr int kSteps = 30000;
 constexpr int kStates = 128;
-constexpr int kVisits = 12;
+constexpr int kVisits = 128;
 constexpr int kDepth = 4;
 struct Value
 {
@@ -44,6 +44,7 @@ struct Frame
   int base_{};
   std::vector<int> slots_;
   std::map<int, int> visits_;
+  std::vector<int> stack_blocks_{};
 };
 struct State
 {
@@ -169,7 +170,8 @@ void Engine::Free(State &p_state, Value p_value, Family p_family, const Location
     return;
   }
   auto &block = p_state.memory_[p_value.target_];
-  if (block.unknown_)
+  if (block.family_ == Family::External ||
+      (block.unknown_ && block.family_ != Family::Stack && block.family_ != Family::Static))
   {
     return;
   }
@@ -397,6 +399,12 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
       }
     }
   }
+  for (const auto id : frame.stack_blocks_)
+  {
+    auto &block = p_state.memory_[id];
+    block.ended_ = true;
+    Remember(block, p_op.at_, "stack allocation expired here");
+  }
   p_state.frames_.pop_back();
   // Field slots may belong to a caller object even when first accessed in a helper.
   std::fill_n(p_state.slots_.begin() + base, fn.slots_, Value{});
@@ -426,11 +434,22 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     return;
   }
   Escape(p_state, p_result, false);
+  for (const auto &block : p_state.memory_)
+  {
+    if (block.family_ == Family::External)
+    {
+      for (const auto &[id, field] : block.fields_)
+      {
+        Escape(p_state, p_state.slots_[field], false);
+      }
+    }
+  }
   for (size_t i = 1; i < p_state.memory_.size(); ++i)
   {
     const auto &block = p_state.memory_[i];
-    if (block.family_ == Family::Stack || block.family_ == Family::Static || block.freed_ ||
-        block.external_ || block.transferred_ || block.unknown_)
+    if (block.family_ == Family::External || block.family_ == Family::Stack ||
+        block.family_ == Family::Static || block.freed_ || block.external_ || block.transferred_ ||
+        block.unknown_)
     {
       continue;
     }
@@ -580,10 +599,32 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Null:
     slots[out] = Value{.integer_ = p_op.number_};
     break;
+  case Op::Terminate:
+    p_state.stop_ = true;
+    break;
+  case Op::StackAllocate:
+    Allocate(p_state, p_op, out, a);
+    frame.stack_blocks_.push_back(slots[out].target_);
+    break;
+  case Op::Multiply:
+  {
+    const auto b = slots[right].integer_;
+    slots[out] = {};
+    if (a.integer_ && b && *a.integer_ >= 0 && *b >= 0 &&
+        (*b == 0 || *a.integer_ <= INT32_MAX / *b))
+    {
+      slots[out].integer_ = *a.integer_ * *b;
+    }
+    break;
+  }
   case Op::Allocate:
   case Op::Resize:
   case Op::Local:
-    Allocate(p_state, p_op, out, a);
+    // Direct calls bind the receiver and references to their actual arguments.
+    if (p_op.family_ != Family::External || p_state.frames_.size() == 1)
+    {
+      Allocate(p_state, p_op, out, a);
+    }
     break;
   case Op::Copy:
   case Op::Move:
@@ -771,7 +812,9 @@ Report Engine::Run(int p_entry)
   {
     findings.clear();
   }
-  if (!report_.gaps_.empty())
+  // Scalar arguments expose no allocation. Other gaps may hide a transfer.
+  if (std::ranges::any_of(report_.gaps_,
+                          [](const auto &p_gap) { return p_gap != "external scalar call"; }))
   {
     std::erase_if(findings, [](const auto &p_f) { return p_f.rule_ == 6; });
   }

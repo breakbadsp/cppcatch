@@ -22,7 +22,7 @@ def line(item):
     return int(item["at"].rsplit(":", 2)[1])
 
 
-def check_suite():
+def check_suite(fixtures):
     rows = fixtures.read_text().splitlines()
     expected = {start: (end, want) for start, end, want, _ in fixture_labels(fixtures)}
     args = ["--json", str(fixtures), "--", "-std=c++20"]
@@ -43,8 +43,10 @@ def check_suite():
         item = coverage[number]
         status = item["status"]
         outcome, _, reason = want.partition(":")
+        reason, _, rule = reason.partition("+")
         if outcome in {"partial", "skipped"}:
-            assert reason and item["reasons"] == [reason] and status == outcome and not found, item
+            assert reason and item["reasons"] == [reason] and status == outcome, item
+            assert found == ([rule] if rule else []), (item, found)
         else:
             assert status == "complete" and (found or ["ok"]) == [want], (number, rows[number-1], item, found)
 
@@ -95,7 +97,8 @@ int main(){
     assert lowered == ["3", "2", "1"], events
 
 
-check_suite()
+check_suite(fixtures)
+check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
     check_cli(Path(temp))
     check_cleanup(Path(temp))

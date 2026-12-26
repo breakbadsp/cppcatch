@@ -9,7 +9,7 @@ track an allocation across raw aliases, unique moves and shared ownership.
 ## Build and run
 
 The tested configuration uses Clang and LLVM 23 with development headers,
-libclang-cpp, a C++23 standard library, CMake 3.25+, Ninja and Python 3 for tests.
+libclang-cpp, a C++23 standard library, CMake 3.25+, Ninja and Python 3.11+ for tests.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++
@@ -35,7 +35,7 @@ or invocation error. Always inspect coverage, including when the exit code is 0.
 
 The [Phase 1 design](docs/phase-1-design.md) describes the eight rules and test
 pairs. Coverage is relative to the modeled subset. Partial functions can have
-findings, but leak reports require complete paths. Skipped functions have no
+findings, but unresolved ownership transfers suppress leak reports. Skipped functions have no
 usable verdict. Unsupported calls, complex expressions, range iteration,
 user-defined constructors and indirect ownership can limit analysis. CppCatch
 does not currently model general exception propagation, threads, cross-file

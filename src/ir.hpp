@@ -31,7 +31,8 @@ enum class Family
   C,
   Stack,
   Static,
-  Managed
+  Managed,
+  External
 };
 enum class Op
 {
@@ -68,7 +69,10 @@ enum class Op
   Store,
   Load,
   FieldAddress,
-  IndirectOwner
+  IndirectOwner,
+  Terminate,
+  StackAllocate,
+  Multiply
 };
 struct Instruction
 {
