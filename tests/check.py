@@ -1,0 +1,104 @@
+"""End-to-end checks for the CLI, typed lowering, and diagnostic evidence."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+binary, compiler = sys.argv[1:]
+fixtures = Path(__file__).with_name("cases.cpp").resolve()
+
+
+def run(*args, expected=0):
+    result = subprocess.run([binary, *args], text=True, capture_output=True, timeout=30)
+    assert result.returncode == expected, (args, result.returncode, result.stderr, result.stdout[:2000])
+    return result
+
+
+def line(item):
+    return int(item["at"].rsplit(":", 2)[1])
+
+
+def check_suite():
+    rows = fixtures.read_text().splitlines()
+    expected = {}
+    for end, row in enumerate(rows, 1):
+        if "// " in row:
+            start = end
+            while "(" not in rows[start - 1] or rows[start - 1].startswith(" "):
+                start -= 1
+                assert start > 0
+            expected[start] = (end, row.split("// ")[-1])
+    args = ["--json", str(fixtures), "--", "-std=c++20"]
+    result = run(*args, expected=1)
+    assert result.stdout == run(*args, expected=1).stdout
+    report = json.loads(result.stdout)
+    assert not report["parse_error"]
+    coverage = {line(item): item for item in report["functions"]}
+    assert coverage.keys() == expected.keys(), (coverage.keys() ^ expected.keys())
+    actual = {}
+    for bug in report["findings"]:
+        assert bug["notes"], bug
+        assert line(bug) not in actual, bug
+        actual[line(bug)] = bug["rule"]
+    assert all(any(start <= i <= end for start, (end, _) in expected.items()) for i in actual)
+    for number, (end, want) in expected.items():
+        found = [rule for i, rule in actual.items() if number <= i <= end]
+        item = coverage[number]
+        status = item["status"]
+        if want in {"partial", "skipped"}:
+            assert item["reasons"] and status == want and not found, item
+        else:
+            assert status == "complete" and (found or ["ok"]) == [want], (number, rows[number-1], item, found)
+
+
+def check_cli(directory):
+    source = directory / "sample.cpp"
+    source.write_text("int Local() { int x = 1; return x; }\n")
+    database = [{"file": str(source), "directory": str(directory),
+                 "arguments": [compiler, "-std=c++20", "-c", str(source)]}]
+    (directory / "compile_commands.json").write_text(json.dumps(database))
+    clean = run("-p", directory, source)
+    assert "0 findings, 1 functions" in clean.stdout
+    source.write_text("int Broken() {\n  int* p = new int{5};\n  int* q=p;\n  delete p;\n  return *q;\n}\n")
+    bad = run("-p", directory, source, expected=1)
+    for fragment in [":5:", "CC001", ":2:", "storage acquired", ":4:", "storage released"]:
+        assert fragment in bad.stdout, bad
+    source.write_text("int BadSyntax( {")
+    invalid = run("--json", source, "--", "-std=c++20", expected=2)
+    assert json.loads(invalid.stdout)["parse_error"] and "error:" in invalid.stderr
+
+
+def check_cleanup(directory):
+    source = directory / "order.cpp"
+    source.write_text("""#include <cstdio>
+struct Probe {
+  int tag;
+  explicit Probe(int value):tag(value){}
+  ~Probe(){std::printf("%d ",tag);}
+};
+int main(){
+  Probe a{1};
+  {
+    Probe b{2};
+    Probe{3};
+  }
+  return 0;
+}
+""")
+    executable = directory / "order"
+    subprocess.run([compiler, "-std=c++20", str(source), "-o", str(executable)], check=True)
+    assert subprocess.check_output([executable], text=True) == "3 2 1 "
+    events = run("--trace", "--dump-ir", source, "--", "-std=c++20").stderr
+    assert "main 0 " in events
+    tags = {number: tag for number, line in enumerate(source.read_text().splitlines(), 1)
+            for tag in "123" if "{" + tag + "}" in line}
+    lowered = [tags[int(event.split()[-1])] for event in events.splitlines()
+               if event.startswith("main ") and ":" in event.split()[1] and " destroy " in event]
+    assert lowered == ["3", "2", "1"], events
+
+
+check_suite()
+with tempfile.TemporaryDirectory() as temp:
+    check_cli(Path(temp))
+    check_cleanup(Path(temp))

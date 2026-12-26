@@ -1,0 +1,1338 @@
+#include "ir.hpp"
+#include <algorithm>
+#include <clang/AST/ASTConsumer.h>
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/DeclCXX.h>
+#include <clang/AST/ExprCXX.h>
+#include <clang/AST/StmtCXX.h>
+#include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/FrontendActions.h>
+#include <clang/Tooling/CommonOptionsParser.h>
+#include <clang/Tooling/Tooling.h>
+#include <format>
+#include <limits>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/raw_ostream.h>
+#include <utility>
+
+namespace cppcatch
+{
+namespace
+{
+using namespace clang;
+namespace cl = llvm::cl;
+cl::OptionCategory category("CppCatch options");
+cl::opt<bool> json("json", cl::desc("Emit JSON findings and per-function coverage"),
+                   cl::cat(category));
+cl::opt<bool> trace("trace", cl::desc("Print path events to stderr"), cl::cat(category));
+cl::opt<bool> dump("dump-ir", cl::desc("Print lowered instructions to stderr"), cl::cat(category));
+cl::opt<bool> headers("headers", cl::desc("Analyze definitions in project headers"),
+                      cl::cat(category));
+using ExprPtr = const Expr *;
+using StmtPtr = const Stmt *;
+Kind Classify(QualType p_type)
+{
+  if (p_type.isNull())
+  {
+    return Kind::Plain;
+  }
+  const auto type = p_type.getNonReferenceType();
+  if (type->isPointerType())
+  {
+    return Kind::Raw;
+  }
+  const auto *record = type->getAsCXXRecordDecl();
+  if (record && record->isInStdNamespace() && record->getIdentifier())
+  {
+    const auto name = record->getName();
+    if (name == "unique_ptr")
+    {
+      return Kind::Unique;
+    }
+    if (name == "shared_ptr")
+    {
+      return Kind::Shared;
+    }
+    if (name == "basic_string_view" || name == "span")
+    {
+      return Kind::Borrow;
+    }
+    if (name == "basic_string")
+    {
+      return Kind::String;
+    }
+  }
+  return Kind::Plain;
+}
+bool IsOwner(Kind p_kind)
+{
+  return p_kind == Kind::Unique || p_kind == Kind::Shared;
+}
+Family Deleter(QualType p_type)
+{
+  const auto *record = p_type.getNonReferenceType()->getAsCXXRecordDecl();
+  if (const auto *spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(record))
+  {
+    const auto &args = spec->getTemplateArgs();
+    if (args.size() && args[0].getKind() == TemplateArgument::Type &&
+        args[0].getAsType()->isArrayType())
+    {
+      return Family::Array;
+    }
+  }
+  return Family::Scalar;
+}
+ExprPtr Strip(ExprPtr p_expr)
+{
+  for (int i = 0; p_expr && i < 64; ++i)
+  {
+    p_expr = p_expr->IgnoreParens();
+    if (const auto *cast = dyn_cast<CastExpr>(p_expr))
+    {
+      p_expr = cast->getSubExpr();
+    }
+    else if (const auto *clean = dyn_cast<ExprWithCleanups>(p_expr))
+    {
+      p_expr = clean->getSubExpr();
+    }
+    else if (const auto *temp = dyn_cast<MaterializeTemporaryExpr>(p_expr))
+    {
+      p_expr = temp->getSubExpr();
+    }
+    else if (const auto *bind = dyn_cast<CXXBindTemporaryExpr>(p_expr))
+    {
+      p_expr = bind->getSubExpr();
+    }
+    else if (const auto *def = dyn_cast<CXXDefaultArgExpr>(p_expr))
+    {
+      p_expr = def->getExpr();
+    }
+    else
+    {
+      break;
+    }
+  }
+  return p_expr;
+}
+struct Cleanup
+{
+  Slot slot_;
+  Op op_;
+};
+struct Loop
+{
+  size_t depth_;
+  std::vector<int> breaks_, continues_;
+};
+class Lower final
+{
+public:
+  explicit Lower(ASTContext &p_context) : context_(&p_context)
+  {
+  }
+  Program Build();
+
+private:
+  ASTContext *context_;
+  Program program_;
+  std::map<const FunctionDecl *, int> ids_;
+  std::map<const ValueDecl *, Slot> slots_;
+  std::map<Slot, Slot> addresses_;
+  std::map<std::pair<Slot, const ValueDecl *>, Slot> fields_;
+  std::set<Slot> global_, references_;
+  std::vector<Cleanup> locals_, temps_;
+  std::vector<Loop> loops_;
+  std::vector<std::pair<size_t, std::vector<int>>> handlers_;
+  Function *fn_{};
+  int depth_{};
+  bool failed_{};
+  Slot result_{};
+  struct Depth
+  {
+    int *depth_;
+    ~Depth()
+    {
+      --*depth_;
+    }
+  };
+  Location At(SourceLocation p_location) const;
+  void Scan(const DeclContext &p_context, int p_depth);
+  void BuildFunction(const FunctionDecl &p_decl);
+  int Id(const FunctionDecl &p_decl);
+  int Pc() const
+  {
+    return static_cast<int>(fn_->code_.size());
+  }
+  Slot Fresh()
+  {
+    return ++fn_->slots_;
+  }
+  Instruction &Emit(Op p_op, SourceLocation p_at, Slot p_out = 0, Slot p_a = 0, Slot p_b = 0);
+  void Gap(SourceLocation p_at, const std::string &p_reason, bool p_stop = true);
+  void Clean(const std::vector<Cleanup> &p_list, size_t p_from, SourceLocation p_at);
+  void Flush(SourceLocation p_at);
+  void Finish(size_t p_base, SourceLocation p_at);
+  void Body(StmtPtr p_stmt);
+  void Scoped(StmtPtr p_stmt);
+  void LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post);
+  void Declare(const VarDecl &p_decl);
+  Slot ExprSlot(ExprPtr p_expr, bool p_bind = false);
+  Slot LowerCall(const CallExpr &p_call, bool p_bind);
+  Slot Construct(const CXXConstructExpr &p_ctor);
+  Slot Binary(const BinaryOperator &p_expr);
+  Slot Local(SourceLocation p_at, Family p_family, bool p_temp = false);
+  Slot Temp(Kind p_kind);
+  void Assign(Slot p_to, Slot p_from, ExprPtr p_expr, Kind p_kind, SourceLocation p_at);
+  Slot Unknown(SourceLocation p_at);
+  Slot Use(Slot p_slot, SourceLocation p_at, bool p_bind);
+  Slot Test(ExprPtr p_expr);
+  int Jump(Op p_op, SourceLocation p_at, Slot p_source = 0);
+  void Patch(int p_pc)
+  {
+    fn_->code_[p_pc].number_ = Pc();
+  }
+};
+Location Lower::At(SourceLocation p_location) const
+{
+  const auto source = context_->getSourceManager().getPresumedLoc(p_location);
+  if (source.isInvalid())
+  {
+    return fn_ ? fn_->at_ : Location{};
+  }
+  return {source.getFilename(), source.getLine(), source.getColumn()};
+}
+int Lower::Id(const FunctionDecl &p_decl)
+{
+  return ids_.try_emplace(p_decl.getCanonicalDecl(), static_cast<int>(ids_.size() + 1))
+      .first->second;
+}
+Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slot p_b)
+{
+  static constexpr std::string_view kNames[] = {
+      "unknown", "constant", "null",   "allocate", "realloc",    "local",   "copy",
+      "move",    "borrow",   "offset", "use",      "release",    "destroy", "drop",
+      "reset",   "detach",   "swap",   "escape",   "opaque",     "call",    "branch",
+      "jump",    "return",   "test",   "add",      "end-object", "gap"};
+  auto &item = fn_->code_.emplace_back();
+  item.op_ = p_op;
+  item.at_ = At(p_at);
+  item.out_ = p_out;
+  item.a_ = p_a;
+  item.b_ = p_b;
+  item.text_ = kNames[std::to_underlying(p_op)];
+  return item;
+}
+void Lower::Gap(SourceLocation p_at, const std::string &p_reason, bool p_stop)
+{
+  auto &op = Emit(Op::Gap, p_at);
+  op.number_ = p_stop;
+  op.text_ = p_reason;
+}
+void Lower::Clean(const std::vector<Cleanup> &p_list, size_t p_from, SourceLocation p_at)
+{
+  for (size_t i = p_list.size(); i > p_from; --i)
+  {
+    const auto &entry = p_list[i - 1];
+    Emit(entry.op_, p_at, 0, entry.slot_);
+  }
+}
+void Lower::Finish(size_t p_base, SourceLocation p_at)
+{
+  Clean(locals_, p_base, p_at);
+  locals_.resize(p_base);
+}
+void Lower::Flush(SourceLocation p_at)
+{
+  Clean(temps_, 0, p_at);
+  temps_.clear();
+}
+Slot Lower::Local(SourceLocation p_at, Family p_family, bool p_temp)
+{
+  const Slot slot = Fresh();
+  Emit(Op::Local, p_at, slot).family_ = p_family;
+  if (p_family == Family::Stack)
+  {
+    (p_temp ? temps_ : locals_).push_back({slot, Op::Destroy});
+  }
+  return slot;
+}
+Slot Lower::Temp(Kind p_kind)
+{
+  const Slot slot = Fresh();
+  if (IsOwner(p_kind))
+  {
+    temps_.push_back({slot, Op::Drop});
+  }
+  return slot;
+}
+Slot Lower::Unknown(SourceLocation p_at)
+{
+  const Slot out = Fresh();
+  Emit(Op::Unknown, p_at, out);
+  return out;
+}
+Slot Lower::Use(Slot p_slot, SourceLocation p_at, bool p_bind)
+{
+  if (!p_bind)
+  {
+    Emit(Op::Use, p_at, 0, p_slot);
+  }
+  const Slot out = Fresh();
+  Emit(Op::Borrow, p_at, out, p_slot);
+  return out;
+}
+void Lower::Assign(Slot p_to, Slot p_from, ExprPtr p_expr, Kind p_kind, SourceLocation p_at)
+{
+  const bool move = IsOwner(p_kind) && p_expr &&
+                    (p_expr->isXValue() || p_expr->isPRValue() || p_kind == Kind::Unique);
+  Emit(move ? Op::Move : Op::Copy, p_at, p_to, p_from).kind_ = p_kind;
+  if (global_.contains(p_to))
+  {
+    Emit(Op::Escape, p_at, 0, p_to);
+  }
+}
+int Lower::Jump(Op p_op, SourceLocation p_at, Slot p_source)
+{
+  const int pc = Pc();
+  Emit(p_op, p_at, 0, p_source);
+  return pc;
+}
+Slot Lower::Test(ExprPtr p_expr)
+{
+  const auto slot = ExprSlot(p_expr);
+  if (temps_.empty())
+  {
+    return slot;
+  }
+  const Slot copy = Fresh();
+  Emit(Op::Copy, p_expr->getExprLoc(), copy, slot);
+  Flush(p_expr->getEndLoc());
+  return copy;
+}
+void Lower::Declare(const VarDecl &p_decl)
+{
+  const auto at = p_decl.getLocation();
+  const auto type = p_decl.getType();
+  const auto kind = Classify(type);
+  const auto *init = p_decl.getInit();
+  const bool global = p_decl.hasGlobalStorage();
+  auto slot = Fresh();
+  slots_[&p_decl] = slot;
+  if (global)
+  {
+    global_.insert(slot);
+  }
+  if (type->isReferenceType() && init)
+  {
+    const auto start = temps_.size();
+    const auto source = ExprSlot(init, kind != Kind::Raw);
+    if (IsOwner(kind) || kind == Kind::Raw || kind == Kind::String || kind == Kind::Borrow)
+    {
+      slots_[&p_decl] = source;
+    }
+    else
+    {
+      Emit(Op::Borrow, at, slot, source);
+      references_.insert(slot);
+    }
+    for (size_t i = start; i < temps_.size(); ++i)
+    {
+      if (temps_[i].slot_ == source)
+      {
+        locals_.push_back(temps_[i]);
+        temps_.erase(temps_.begin() + i);
+        break;
+      }
+    }
+  }
+  else if (kind == Kind::String || type->isArrayType())
+  {
+    if (init && kind == Kind::String)
+    {
+      const auto source = ExprSlot(init);
+      Emit(Op::Use, at, 0, source);
+    }
+    slots_[&p_decl] = Local(at, global ? Family::Static : Family::Stack);
+  }
+  else
+  {
+    if (!global && IsOwner(kind))
+    {
+      locals_.push_back({slot, Op::Drop});
+    }
+    if ((kind == Kind::Plain || kind == Kind::Raw) && !global)
+    {
+      addresses_[slot] = Local(at, Family::Stack);
+    }
+    if (init && kind == Kind::Plain && type->isRecordType() && isa<InitListExpr>(Strip(init)) &&
+        type->getAsCXXRecordDecl() && !type->getAsCXXRecordDecl()->getNumBases())
+    {
+      const auto *list = cast<InitListExpr>(Strip(init));
+      unsigned i = 0;
+      for (const auto *field : type->getAsCXXRecordDecl()->fields())
+      {
+        if (i >= list->getNumInits())
+        {
+          break;
+        }
+        const auto *child = list->getInit(i++);
+        const auto target = Fresh();
+        fields_[{addresses_[slot], field}] = target;
+        const auto field_kind = Classify(field->getType());
+        if (IsOwner(field_kind))
+        {
+          locals_.push_back({target, Op::Drop});
+        }
+        if (child)
+        {
+          Assign(target, ExprSlot(child), child, field_kind, at);
+        }
+      }
+    }
+    else if (init)
+    {
+      const auto source = ExprSlot(init);
+      Assign(slot, source, init, kind, at);
+    }
+    else
+    {
+      Emit(Op::Unknown, at, slot);
+    }
+  }
+  Flush(p_decl.getEndLoc());
+}
+void Lower::Scoped(StmtPtr p_stmt)
+{
+  if (!p_stmt)
+  {
+    return;
+  }
+  const auto start = locals_.size();
+  Body(p_stmt);
+  Finish(start, p_stmt->getEndLoc());
+}
+void Lower::LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post)
+{
+  const auto at = p_stmt->getBeginLoc();
+  const int head = Pc();
+  int done = -1;
+  if (p_test && !p_post)
+  {
+    done = Jump(Op::Branch, at, Test(p_test));
+  }
+  loops_.push_back({locals_.size(), {}, {}});
+  Scoped(p_stmt);
+  for (auto pc : loops_.back().continues_)
+  {
+    Patch(pc);
+  }
+  if (p_inc)
+  {
+    ExprSlot(p_inc);
+    Flush(at);
+  }
+  if (p_post)
+  {
+    done = Jump(Op::Branch, at, Test(p_test));
+  }
+  Emit(Op::Jump, at).number_ = head;
+  if (done >= 0)
+  {
+    Patch(done);
+  }
+  for (auto pc : loops_.back().breaks_)
+  {
+    Patch(pc);
+  }
+  loops_.pop_back();
+}
+void Lower::Body(StmtPtr p_stmt)
+{
+  if (!p_stmt || failed_)
+  {
+    return;
+  }
+  Depth guard{&depth_};
+  if (++depth_ > 160 || Pc() > 16000)
+  {
+    failed_ = true;
+    return;
+  }
+  const auto at = p_stmt->getBeginLoc();
+  const auto start = locals_.size();
+  if (const auto *block = dyn_cast<CompoundStmt>(p_stmt))
+  {
+    for (const auto *stmt : block->body())
+    {
+      Body(stmt);
+    }
+    Finish(start, block->getRBracLoc());
+  }
+  else if (const auto *decl = dyn_cast<DeclStmt>(p_stmt))
+  {
+    for (const auto *item : decl->decls())
+    {
+      if (const auto *variable = dyn_cast<VarDecl>(item))
+      {
+        Declare(*variable);
+      }
+    }
+  }
+  else if (const auto *ret = dyn_cast<ReturnStmt>(p_stmt))
+  {
+    if (const auto *expr = ret->getRetValue())
+    {
+      const auto value = ExprSlot(expr, fn_->result_ == Kind::Reference);
+      Assign(result_, value, expr, fn_->result_, at);
+    }
+    Flush(at);
+    Clean(locals_, 0, at);
+    Emit(Op::Return, at, 0, result_);
+  }
+  else if (const auto *branch = dyn_cast<IfStmt>(p_stmt))
+  {
+    Body(branch->getInit());
+    Body(branch->getConditionVariableDeclStmt());
+    const int no = Jump(Op::Branch, at, Test(branch->getCond()));
+    Scoped(branch->getThen());
+    const int done = Jump(Op::Jump, at);
+    Patch(no);
+    Scoped(branch->getElse());
+    Patch(done);
+    Finish(start, p_stmt->getEndLoc());
+  }
+  else if (const auto *loop = dyn_cast<WhileStmt>(p_stmt))
+  {
+    LoopBody(loop->getBody(), loop->getCond(), nullptr, false);
+  }
+  else if (const auto *loop = dyn_cast<DoStmt>(p_stmt))
+  {
+    LoopBody(loop->getBody(), loop->getCond(), nullptr, true);
+  }
+  else if (const auto *range = dyn_cast<CXXForRangeStmt>(p_stmt))
+  {
+    Body(range->getInit());
+    Body(range->getRangeStmt());
+    Body(range->getBeginStmt());
+    Body(range->getEndStmt());
+    Gap(at, "range iterator effects", false);
+    LoopBody(range->getBody(), range->getCond(), range->getInc(), false);
+    Finish(start, p_stmt->getEndLoc());
+  }
+  else if (const auto *loop = dyn_cast<ForStmt>(p_stmt))
+  {
+    Body(loop->getInit());
+    LoopBody(loop->getBody(), loop->getCond(), loop->getInc(), false);
+    Finish(start, p_stmt->getEndLoc());
+  }
+  else if (!loops_.empty() && (isa<ContinueStmt>(p_stmt) || isa<BreakStmt>(p_stmt)))
+  {
+    auto &loop = loops_.back();
+    Clean(locals_, loop.depth_, at);
+    (isa<BreakStmt>(p_stmt) ? loop.breaks_ : loop.continues_).push_back(Jump(Op::Jump, at));
+  }
+  else if (const auto *attempt = dyn_cast<CXXTryStmt>(p_stmt))
+  {
+    if (attempt->getNumHandlers() != 1 || attempt->getHandler(0)->getExceptionDecl())
+    {
+      Gap(at, "typed exception handler");
+      return;
+    }
+    handlers_.emplace_back(start, std::vector<int>{});
+    Body(attempt->getTryBlock());
+    const int done = Jump(Op::Jump, at);
+    for (int pc : handlers_.back().second)
+    {
+      Patch(pc);
+    }
+    handlers_.pop_back();
+    Scoped(attempt->getHandler(0)->getHandlerBlock());
+    Patch(done);
+  }
+  else if (const auto *thrown = dyn_cast<CXXThrowExpr>(p_stmt))
+  {
+    if (handlers_.empty())
+    {
+      Gap(at, "unhandled throw");
+      return;
+    }
+    if (thrown->getSubExpr())
+    {
+      ExprSlot(thrown->getSubExpr());
+    }
+    Flush(at);
+    Clean(locals_, handlers_.back().first, at);
+    handlers_.back().second.push_back(Jump(Op::Jump, at));
+  }
+  else if (const auto *expr = dyn_cast<Expr>(p_stmt))
+  {
+    ExprSlot(expr);
+    Flush(expr->getEndLoc());
+  }
+  else if (!isa<NullStmt>(p_stmt))
+  {
+    Gap(at, p_stmt->getStmtClassName());
+  }
+}
+Slot Lower::Binary(const BinaryOperator &p_expr)
+{
+  const auto at = p_expr.getOperatorLoc();
+  const auto *lhs = p_expr.getLHS();
+  const auto *rhs = p_expr.getRHS();
+  const auto opcode = p_expr.getOpcode();
+  if (opcode == BO_LAnd || opcode == BO_LOr)
+  {
+    const auto out = Fresh();
+    const auto left = ExprSlot(lhs);
+    Emit(Op::Constant, at, out).number_ = opcode == BO_LOr;
+    const auto no = Jump(Op::Branch, at, left);
+    int done = -1;
+    if (opcode == BO_LOr)
+    {
+      done = Jump(Op::Jump, at);
+      Patch(no);
+    }
+    const auto right = ExprSlot(rhs);
+    Emit(Op::Copy, at, out, right);
+    Patch(done < 0 ? no : done);
+    return out;
+  }
+  if (opcode == BO_Assign)
+  {
+    const auto right = ExprSlot(rhs);
+    const auto left = ExprSlot(lhs);
+    if (isa<DeclRefExpr, MemberExpr>(Strip(lhs)) && !references_.contains(left))
+    {
+      Assign(left, right, rhs, Classify(lhs->getType()), at);
+    }
+    return left;
+  }
+  const auto left = ExprSlot(lhs);
+  if (opcode == BO_Comma)
+  {
+    return ExprSlot(rhs);
+  }
+  const auto *literal = dyn_cast<IntegerLiteral>(Strip(rhs));
+  const bool null = isa<CXXNullPtrLiteralExpr, GNUNullExpr>(Strip(rhs));
+  if ((literal || null) && p_expr.isComparisonOp())
+  {
+    const auto out = Fresh();
+    auto &op = Emit(Op::Test, at, out, left);
+    op.number_ = literal ? static_cast<int>(literal->getValue().getLimitedValue(INT_MAX)) : 0;
+    op.text_ = p_expr.getOpcodeStr().str();
+    return out;
+  }
+  if (literal && (opcode == BO_Add || opcode == BO_Sub))
+  {
+    const auto out = Fresh();
+    Emit(lhs->getType()->isPointerType() ? Op::Offset : Op::Add, at, out, left).number_ =
+        static_cast<int>(literal->getValue().getLimitedValue(INT_MAX)) *
+        (opcode == BO_Add ? 1 : -1);
+    return out;
+  }
+  ExprSlot(rhs);
+  if (p_expr.getType()->isPointerType())
+  {
+    Gap(at, "symbolic offset", false);
+    Emit(Op::Escape, at, 0, left);
+  }
+  return Unknown(at);
+}
+Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
+{
+  if (!p_expr || failed_)
+  {
+    return 0;
+  }
+  Depth guard{&depth_};
+  if (++depth_ > 160 || Pc() > 16000)
+  {
+    failed_ = true;
+    return 0;
+  }
+  const auto *expr = Strip(p_expr);
+  if (!expr)
+  {
+    Gap(p_expr->getExprLoc(), "missing expression");
+    return 0;
+  }
+  const auto at = expr->getExprLoc();
+  if (const auto *constant = dyn_cast<ConstantExpr>(expr))
+  {
+    return ExprSlot(constant->getSubExpr(), p_bind);
+  }
+  if (isa<SourceLocExpr, PredefinedExpr>(expr))
+  {
+    return Unknown(at);
+  }
+  if (const auto *rewritten = dyn_cast<CXXRewrittenBinaryOperator>(expr))
+  {
+    return ExprSlot(rewritten->getSemanticForm(), p_bind);
+  }
+  if (const auto *ref = dyn_cast<DeclRefExpr>(expr))
+  {
+    const auto *decl = ref->getDecl();
+    if (!slots_.contains(decl))
+    {
+      auto slot = Fresh();
+      slots_[decl] = slot;
+      global_.insert(slot);
+      Emit(Op::Unknown, at, slot);
+    }
+    const auto slot = slots_[decl];
+    if (!p_bind && references_.contains(slot))
+    {
+      Emit(Op::Use, at, 0, slot);
+    }
+    if ((p_bind || expr->getType()->isRecordType()) && addresses_.contains(slot))
+    {
+      return addresses_[slot];
+    }
+    return slot;
+  }
+  if (const auto *alloc = dyn_cast<CXXNewExpr>(expr))
+  {
+    if (auto size = alloc->getArraySize())
+    {
+      ExprSlot(*size);
+    }
+    bool nullable = false;
+    if (alloc->getNumPlacementArgs())
+    {
+      if (alloc->getNumPlacementArgs() != 1 ||
+          !alloc->getPlacementArg(0)->getType().getAsString().contains("nothrow_t"))
+      {
+        Gap(at, "placement construction");
+        return 0;
+      }
+      nullable = true;
+    }
+    if (alloc->hasInitializer())
+    {
+      ExprSlot(alloc->getInitializer());
+    }
+    const auto out = Fresh();
+    auto &op = Emit(Op::Allocate, at, out);
+    op.family_ = alloc->isArray() ? Family::Array : Family::Scalar;
+    op.number_ = nullable;
+    return out;
+  }
+  if (const auto *del = dyn_cast<CXXDeleteExpr>(expr))
+  {
+    const auto pointer = ExprSlot(del->getArgument());
+    Emit(Op::Release, at, 0, pointer).family_ = del->isArrayForm() ? Family::Array : Family::Scalar;
+    return 0;
+  }
+  if (const auto *unary = dyn_cast<UnaryOperator>(expr))
+  {
+    const auto opcode = unary->getOpcode();
+    if (opcode == UO_AddrOf)
+    {
+      const auto slot = ExprSlot(unary->getSubExpr(), true);
+      if (global_.contains(slot))
+      {
+        return Local(at, Family::Static);
+      }
+      return slot;
+    }
+    const auto value = ExprSlot(unary->getSubExpr());
+    if (opcode == UO_Deref)
+    {
+      return Use(value, at, p_bind);
+    }
+    if (opcode == UO_LNot)
+    {
+      const auto out = Fresh();
+      Emit(Op::Test, at, out, value).text_ = "==";
+      return out;
+    }
+    if (unary->isIncrementDecrementOp())
+    {
+      const bool pointer = unary->getType()->isPointerType();
+      Emit(pointer ? Op::Offset : Op::Add, at, value, value).number_ =
+          unary->isIncrementOp() ? 1 : -1;
+    }
+    return value;
+  }
+  if (const auto *op = dyn_cast<BinaryOperator>(expr))
+  {
+    return Binary(*op);
+  }
+  if (const auto *index = dyn_cast<ArraySubscriptExpr>(expr))
+  {
+    auto base = ExprSlot(index->getBase());
+    if (p_bind)
+    {
+      if (const auto *num = dyn_cast<IntegerLiteral>(Strip(index->getIdx())))
+      {
+        const auto out = Fresh();
+        Emit(Op::Offset, at, out, base).number_ =
+            static_cast<int>(num->getValue().getLimitedValue(INT_MAX));
+        base = out;
+      }
+      else
+      {
+        Gap(at, "symbolic element address");
+      }
+    }
+    return Use(base, at, p_bind);
+  }
+  if (const auto *field = dyn_cast<MemberExpr>(expr))
+  {
+    const auto base = ExprSlot(field->getBase());
+    if (field->isArrow() || !p_bind)
+    {
+      Emit(Op::Use, at, 0, base);
+    }
+    const auto key = std::make_pair(base, field->getMemberDecl());
+    if (!fields_.contains(key))
+    {
+      const auto slot = Fresh();
+      fields_[key] = slot;
+      if (IsOwner(Classify(field->getType())))
+      {
+        locals_.push_back({slot, Op::Drop});
+      }
+      else
+      {
+        Emit(Op::Borrow, at, slot, base);
+      }
+    }
+    return fields_[key];
+  }
+  if (const auto *call = dyn_cast<CallExpr>(expr))
+  {
+    return LowerCall(*call, p_bind);
+  }
+  if (const auto *ctor = dyn_cast<CXXConstructExpr>(expr))
+  {
+    return Construct(*ctor);
+  }
+  if (const auto *cond = dyn_cast<ConditionalOperator>(expr))
+  {
+    const auto kind = Classify(expr->getType());
+    const auto out = Temp(kind);
+    const auto no = Jump(Op::Branch, at, ExprSlot(cond->getCond()));
+    Assign(out, ExprSlot(cond->getTrueExpr()), cond->getTrueExpr(), kind, at);
+    const auto done = Jump(Op::Jump, at);
+    Patch(no);
+    Assign(out, ExprSlot(cond->getFalseExpr()), cond->getFalseExpr(), kind, at);
+    Patch(done);
+    return out;
+  }
+  if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, CXXScalarValueInitExpr, ImplicitValueInitExpr>(expr))
+  {
+    const auto out = Fresh();
+    Emit(Op::Null, at, out);
+    return out;
+  }
+  if (const auto *num = dyn_cast<IntegerLiteral>(expr))
+  {
+    const auto out = Fresh();
+    Emit(Op::Constant, at, out).number_ =
+        static_cast<int>(num->getValue().getLimitedValue(INT_MAX));
+    return out;
+  }
+  if (const auto *boolean = dyn_cast<CXXBoolLiteralExpr>(expr))
+  {
+    const auto out = Fresh();
+    Emit(Op::Constant, at, out).number_ = boolean->getValue();
+    return out;
+  }
+  if (isa<StringLiteral>(expr))
+  {
+    return Local(at, Family::Static);
+  }
+  if (isa<CXXThisExpr>(expr))
+  {
+    return 0;
+  }
+  if (const auto *list = dyn_cast<InitListExpr>(expr))
+  {
+    Slot last = 0;
+    for (const auto *child : list->inits())
+    {
+      last = ExprSlot(child);
+    }
+    if (list->getNumInits() > 1)
+    {
+      Gap(at, "aggregate initialization", false);
+    }
+    return last;
+  }
+  if (!isa<UnaryExprOrTypeTraitExpr, CharacterLiteral, FloatingLiteral, CXXDefaultInitExpr>(expr))
+  {
+    Gap(at, expr->getStmtClassName());
+  }
+  return Unknown(at);
+}
+Slot Lower::Construct(const CXXConstructExpr &p_ctor)
+{
+  const auto kind = Classify(p_ctor.getType());
+  const auto at = p_ctor.getExprLoc();
+  const auto *first = p_ctor.getNumArgs() ? p_ctor.getArg(0) : nullptr;
+  const auto source = ExprSlot(first);
+  if (kind == Kind::String)
+  {
+    if (first)
+    {
+      Emit(Op::Use, at, 0, source);
+    }
+    return Local(at, Family::Stack, true);
+  }
+  if (kind == Kind::Borrow)
+  {
+    return Use(source, at, true);
+  }
+  if (IsOwner(kind))
+  {
+    const auto out = Temp(kind);
+    if (!first)
+    {
+      Emit(Op::Null, at, out);
+      return out;
+    }
+    if (p_ctor.getNumArgs() > 1 && !isa<CXXDefaultArgExpr>(p_ctor.getArg(1)))
+    {
+      const auto *deleter = dyn_cast<DeclRefExpr>(Strip(p_ctor.getArg(1)));
+      if (!deleter || !deleter->getDecl()->getIdentifier() ||
+          deleter->getDecl()->getName() != "free")
+      {
+        Gap(at, "custom deleter or aliasing constructor");
+        return out;
+      }
+    }
+    auto &op = Emit(first->isXValue() || first->isPRValue() ? Op::Move : Op::Copy, at, out, source);
+    op.kind_ = kind;
+    op.family_ = p_ctor.getNumArgs() > 1 && !isa<CXXDefaultArgExpr>(p_ctor.getArg(1))
+                     ? Family::C
+                     : Deleter(p_ctor.getType());
+    return out;
+  }
+  if (isa<CXXTemporaryObjectExpr>(&p_ctor))
+  {
+    Gap(at, "user constructor", false);
+    return Local(at, Family::Stack, true);
+  }
+  if (!p_ctor.getConstructor()->isTrivial())
+  {
+    Gap(at, "user constructor", false);
+  }
+  return Unknown(at);
+}
+Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
+{
+  const auto at = p_call.getExprLoc();
+  const auto *callee = p_call.getDirectCallee();
+  const auto name = callee ? callee->getNameAsString() : std::string{};
+  const bool standard = callee && callee->isInStdNamespace();
+  const auto kind = Classify(p_call.getType());
+  const auto *member = dyn_cast<CXXMemberCallExpr>(&p_call);
+  const auto *object = member ? member->getImplicitObjectArgument() : nullptr;
+  const auto receiver = object ? ExprSlot(object) : 0;
+  const auto owner_type = object ? Classify(Strip(object)->getType()) : Kind::Plain;
+  std::vector<Slot> args;
+  for (const auto *arg : p_call.arguments())
+  {
+    if (!isa<CXXDefaultArgExpr>(arg))
+    {
+      args.push_back(ExprSlot(arg));
+    }
+  }
+  const auto first = args.empty() ? 0 : args.front();
+  const auto second = args.size() > 1 ? args[1] : 0;
+  if (callee && (standard || callee->isExternC()))
+  {
+    if (name == "free")
+    {
+      Emit(Op::Release, at, 0, first).family_ = Family::C;
+      return 0;
+    }
+    if (name == "malloc" || name == "aligned_alloc" || name == "calloc" || name == "realloc")
+    {
+      const auto out = Fresh();
+      if (name == "realloc" && args.size() > 1)
+      {
+        if (const auto *size = dyn_cast<IntegerLiteral>(Strip(p_call.getArg(1)));
+            size && size->getValue().isZero())
+        {
+          Gap(at, "zero size realloc");
+          return out;
+        }
+      }
+      auto &op = Emit(name == "realloc" ? Op::Resize : Op::Allocate, at, out, first);
+      op.family_ = Family::C;
+      op.number_ = 1;
+      return out;
+    }
+  }
+  if (standard && (name == "move" || name == "forward"))
+  {
+    return first;
+  }
+  if (standard && (name == "make_shared" || name == "make_unique"))
+  {
+    const auto out = Temp(kind);
+    auto &op = Emit(Op::Allocate, at, out);
+    op.kind_ = kind;
+    op.family_ = kind == Kind::Shared ? Family::Managed : Deleter(p_call.getType());
+    return out;
+  }
+  if (standard && name == "swap")
+  {
+    Emit(Op::Swap, at, 0, first, second);
+    return 0;
+  }
+  if (const auto *op = dyn_cast<CXXOperatorCallExpr>(&p_call); op && !args.empty())
+  {
+    const auto lhs = Classify(Strip(op->getArg(0))->getType());
+    if (IsOwner(lhs) || lhs == Kind::Borrow || lhs == Kind::String)
+    {
+      if (op->getOperator() == OO_Equal && args.size() == 2)
+      {
+        if (lhs == Kind::String)
+        {
+          Gap(at, "string mutation");
+          return first;
+        }
+        Assign(first, second, op->getArg(1), lhs, at);
+        return first;
+      }
+      if (op->getOperator() == OO_Star || op->getOperator() == OO_Subscript ||
+          op->getOperator() == OO_Arrow)
+      {
+        return Use(first, at, p_bind);
+      }
+    }
+  }
+  if (member && object)
+  {
+    if (isa_and_nonnull<CXXDestructorDecl>(callee))
+    {
+      Emit(Op::EndObject, at, 0, receiver);
+      return 0;
+    }
+    if (IsOwner(owner_type))
+    {
+      if (name == "get")
+      {
+        return Use(receiver, at, true);
+      }
+      if (name == "release")
+      {
+        const auto out = Fresh();
+        Emit(Op::Detach, at, out, receiver);
+        return out;
+      }
+      if (name == "reset")
+      {
+        if (args.size() > 1)
+        {
+          Gap(at, "custom reset deleter");
+          return 0;
+        }
+        auto &op = Emit(Op::Reset, at, receiver, first);
+        op.kind_ = owner_type;
+        op.family_ = Deleter(Strip(object)->getType());
+        return 0;
+      }
+      if (name == "swap")
+      {
+        Emit(Op::Swap, at, 0, receiver, first);
+        return 0;
+      }
+      if (name == "operator bool")
+      {
+        return receiver;
+      }
+    }
+    if (owner_type == Kind::String || owner_type == Kind::Borrow)
+    {
+      if (name == "data" || name == "c_str" || kind == Kind::Borrow)
+      {
+        return Use(receiver, at, true);
+      }
+      if (name == "front" || name == "back" || name == "at")
+      {
+        return Use(receiver, at, p_bind);
+      }
+      if (name == "size" || name == "empty" || name == "length")
+      {
+        return Unknown(at);
+      }
+    }
+    if (object->getType()->isPointerType() || owner_type == Kind::Plain)
+    {
+      Emit(Op::Use, at, 0, receiver);
+    }
+    args.push_back(receiver);
+  }
+  const auto out = Temp(kind);
+  const bool visible = callee && !member && !standard;
+  if (p_call.getNumArgs() > 1 &&
+      std::ranges::count_if(p_call.arguments(), [&](const Expr *p_arg)
+                            { return p_arg->HasSideEffects(*context_); }) > 1)
+  {
+    Gap(at, "unspecified argument evaluation order");
+  }
+  auto &op = Emit(visible ? Op::Call : Op::Opaque, at, out);
+  op.number_ = visible ? Id(*callee) : 0;
+  op.args_ = std::move(args);
+  return out;
+}
+void Lower::BuildFunction(const FunctionDecl &p_decl)
+{
+  const auto id = Id(p_decl);
+  if (program_.contains(id))
+  {
+    return;
+  }
+  fn_ = &program_[id];
+  fn_->at_ = At(p_decl.getLocation());
+  fn_->name_ = p_decl.getQualifiedNameAsString();
+  fn_->root_ = headers || context_->getSourceManager().isWrittenInMainFile(
+                              context_->getSourceManager().getExpansionLoc(p_decl.getLocation()));
+  slots_.clear();
+  addresses_.clear();
+  global_.clear();
+  references_.clear();
+  fields_.clear();
+  temps_.clear();
+  locals_.clear();
+  failed_ = false;
+  const auto result = p_decl.getReturnType();
+  fn_->result_ = result->isReferenceType() ? Kind::Reference : Classify(result);
+  result_ = Fresh();
+  for (const auto *param : p_decl.parameters())
+  {
+    const auto type = param->getType();
+    const auto kind = Classify(type);
+    const auto slot = Fresh();
+    slots_[param] = slot;
+    fn_->parameters_.push_back({slot, kind, type->isReferenceType()});
+    if (IsOwner(kind) && !type->isReferenceType())
+    {
+      locals_.push_back({slot, Op::Drop});
+    }
+  }
+  Body(p_decl.getBody());
+  const auto at = p_decl.getEndLoc();
+  if (failed_)
+  {
+    fn_->code_.clear();
+    Gap(at, "lowering limit");
+  }
+  Finish(0, at);
+  Emit(Op::Return, at);
+}
+void Lower::Scan(const DeclContext &p_context, int p_depth)
+{
+  if (p_depth > 64)
+  {
+    return;
+  }
+  for (const auto *decl : p_context.decls())
+  {
+    if (decl->isImplicit() || decl->getLocation().isInvalid() ||
+        context_->getSourceManager().isInSystemHeader(decl->getLocation()))
+    {
+      continue;
+    }
+    if (const auto *fn = dyn_cast<FunctionDecl>(decl))
+    {
+      if (fn->doesThisDeclarationHaveABody() && fn->getBody() && !fn->isDependentContext())
+      {
+        BuildFunction(*fn);
+      }
+    }
+    else if (const auto *templ = dyn_cast<FunctionTemplateDecl>(decl))
+    {
+      for (const auto *fn : templ->specializations())
+      {
+        if (fn->getBody() && !fn->isDependentContext())
+        {
+          BuildFunction(*fn);
+        }
+      }
+    }
+    else if (const auto *scope = dyn_cast<DeclContext>(decl);
+             scope && (scope->isNamespace() || scope->isRecord() || isa<LinkageSpecDecl>(decl)))
+    {
+      Scan(*scope, p_depth + 1);
+    }
+  }
+}
+Program Lower::Build()
+{
+  Scan(*context_->getTranslationUnitDecl(), 0);
+  return std::move(program_);
+}
+struct Results
+{
+  std::set<Finding> findings_;
+  llvm::json::Array coverage_;
+  int skipped_{}, partial_{}, count_{};
+  void Record(const Function &p_fn, const Report &p_report);
+  void Print(int p_status);
+};
+std::string Format(const Location &p_at)
+{
+  return std::format("{}:{}:{}", p_at.file_, p_at.line_, p_at.column_);
+}
+void Results::Record(const Function &p_fn, const Report &p_report)
+{
+  ++count_;
+  findings_.insert(p_report.findings_.begin(), p_report.findings_.end());
+  for (const auto &event : p_report.events_)
+  {
+    llvm::errs() << p_fn.name_ << " " << event << "\n";
+  }
+  const auto status = p_report.skipped_        ? "skipped"
+                      : p_report.gaps_.empty() ? "complete"
+                                               : "partial";
+  if (p_report.skipped_)
+  {
+    ++skipped_;
+  }
+  else if (!p_report.gaps_.empty())
+  {
+    ++partial_;
+  }
+  llvm::json::Array gaps;
+  for (const auto &reason : p_report.gaps_)
+  {
+    gaps.push_back(reason);
+    if (!json)
+    {
+      llvm::errs() << Format(p_fn.at_) << " " << p_fn.name_ << " " << status << " (" << reason
+                   << ")\n";
+    }
+  }
+  coverage_.push_back(llvm::json::Object{{"name", p_fn.name_},
+                                         {"at", Format(p_fn.at_)},
+                                         {"status", status},
+                                         {"reasons", std::move(gaps)}});
+}
+void Results::Print(int p_status)
+{
+  llvm::json::Array findings;
+  for (const auto &bug : findings_)
+  {
+    const auto id = std::format("CC{:03}", bug.rule_);
+    if (!json)
+    {
+      llvm::outs() << Format(bug.at_) << " " << id << " " << bug.message_ << "\n";
+    }
+    llvm::json::Array notes;
+    for (const auto &note : bug.notes_)
+    {
+      if (!json)
+      {
+        llvm::outs() << "  " << Format(note.at_) << " " << note.text_ << "\n";
+      }
+      notes.push_back(llvm::json::Object{{"at", Format(note.at_)}, {"message", note.text_}});
+    }
+    findings.push_back(llvm::json::Object{{"at", Format(bug.at_)},
+                                          {"rule", id},
+                                          {"message", bug.message_},
+                                          {"notes", std::move(notes)}});
+  }
+  if (json)
+  {
+    llvm::outs() << llvm::json::Value(llvm::json::Object{{"parse_error", p_status != 0},
+                                                         {"functions", std::move(coverage_)},
+                                                         {"findings", std::move(findings)}})
+                 << "\n";
+  }
+  else
+  {
+    llvm::outs() << std::format("{} findings, {} functions ({} partial, {} skipped)\n",
+                                findings_.size(), count_, partial_, skipped_);
+  }
+}
+class Consumer final : public ASTConsumer
+{
+public:
+  explicit Consumer(Results &p_results) : results_(&p_results)
+  {
+  }
+  void HandleTranslationUnit(ASTContext &p_context) override
+  {
+    if (p_context.getDiagnostics().hasErrorOccurred())
+    {
+      return;
+    }
+    const auto program = Lower(p_context).Build();
+    for (const auto &[id, fn] : program)
+    {
+      if (!fn.root_)
+      {
+        continue;
+      }
+      if (dump)
+      {
+        int pc = 0;
+        for (const auto &op : fn.code_)
+        {
+          llvm::errs() << std::format("{} {} {} {} {} {} {} {}\n", fn.name_, pc++, op.at_.line_,
+                                      op.text_, op.out_, op.a_, op.b_, op.number_);
+        }
+      }
+      results_->Record(fn, Analyze(program, id, trace));
+    }
+  }
+
+private:
+  Results *results_;
+};
+class Action final : public ASTFrontendAction
+{
+public:
+  explicit Action(Results &p_results) : results_(&p_results)
+  {
+  }
+  std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override
+  {
+    return std::make_unique<Consumer>(*results_);
+  }
+
+private:
+  Results *results_;
+};
+class Factory final : public tooling::FrontendActionFactory
+{
+public:
+  Results results_;
+  std::unique_ptr<FrontendAction> create() override
+  {
+    return std::make_unique<Action>(results_);
+  }
+};
+} // namespace
+int Run(int p_count, const char **p_values)
+{
+  auto options = tooling::CommonOptionsParser::create(p_count, p_values, category);
+  if (!options)
+  {
+    llvm::errs() << llvm::toString(options.takeError());
+    return 2;
+  }
+  tooling::ClangTool tool(options->getCompilations(), options->getSourcePathList());
+  tool.appendArgumentsAdjuster(
+      tooling::getInsertArgumentAdjuster("-w", tooling::ArgumentInsertPosition::END));
+  tool.appendArgumentsAdjuster(tooling::getInsertArgumentAdjuster(
+      "-resource-dir=" CPPCATCH_RESOURCE_DIR, tooling::ArgumentInsertPosition::BEGIN));
+  Factory factory;
+  const int status = tool.run(&factory);
+  factory.results_.Print(status);
+  if (status)
+  {
+    return 2;
+  }
+  return factory.results_.findings_.empty() ? 0 : 1;
+}
+} // namespace cppcatch
+int main(int p_count, const char **p_values)
+{
+  return cppcatch::Run(p_count, p_values);
+}

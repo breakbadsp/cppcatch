@@ -1,0 +1,606 @@
+#include "ir.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <format>
+#include <optional>
+
+namespace cppcatch
+{
+namespace
+{
+constexpr int kSteps = 30000;
+constexpr int kStates = 128;
+constexpr int kVisits = 12;
+constexpr int kDepth = 4;
+struct Value
+{
+  int target_{};
+  int group_{};
+  std::optional<std::int64_t> integer_{};
+  std::int64_t offset_{};
+  bool failed_{};
+  bool owns_{};
+  bool shared_{};
+  int predicate_{};
+  bool inverted_{};
+};
+struct Storage
+{
+  Family family_{};
+  bool freed_{}, ended_{}, external_{}, unknown_{}, transferred_{};
+  std::vector<Note> history_;
+};
+struct Frame
+{
+  int function_{};
+  int pc_{};
+  int destination_{};
+  int base_{};
+  std::vector<int> slots_;
+  std::map<int, int> visits_;
+};
+struct State
+{
+  std::vector<Frame> frames_;
+  std::vector<Value> slots_{{}};
+  std::vector<Storage> memory_{{}};
+  std::map<int, bool> conditions_;
+  std::vector<Note> guards_;
+  int next_group_{1};
+  int next_predicate_{1};
+  bool stop_{};
+};
+bool Owner(Kind p_kind)
+{
+  return p_kind == Kind::Shared || p_kind == Kind::Unique;
+}
+Value Borrow(Value p_value)
+{
+  p_value.owns_ = false;
+  return p_value;
+}
+void Remember(Storage &p_storage, const Location &p_location, const std::string &p_text)
+{
+  if (p_storage.history_.size() >= 10)
+  {
+    p_storage.history_.erase(p_storage.history_.begin() + 1);
+  }
+  p_storage.history_.push_back({p_location, p_text});
+}
+class Engine final
+{
+public:
+  Engine(const Program &p_program, bool p_trace) : program_(&p_program), trace_(p_trace)
+  {
+  }
+  Report Run(int p_entry);
+
+private:
+  const Program *program_;
+  bool trace_;
+  std::deque<State> queue_;
+  Report report_;
+  int paths_{};
+  void Gap(const std::string &p_reason)
+  {
+    report_.gaps_.insert(p_reason);
+  }
+  void Queue(State p_state);
+  void Enter(State &p_state, int p_id, int p_destination, const std::vector<int> &p_args);
+  void Execute(State &p_state, const Instruction &p_op);
+  void Exit(State &p_state, const Instruction &p_op, Value p_result);
+  void ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
+                 int p_target);
+  void Allocate(State &p_state, const Instruction &p_op, int p_out, Value p_old);
+  void Free(State &p_state, Value p_value, Family p_family, const Location &p_at);
+  void Drop(State &p_state, int p_slot, const Location &p_at);
+  void SetOwner(State &p_state, int p_slot, Value p_value, const Instruction &p_op);
+  void Escape(State &p_state, Value p_value, bool p_opaque);
+  void Branch(State &p_state, const Instruction &p_op, int p_source);
+};
+
+void Engine::ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
+                       int p_target)
+{
+  auto notes = p_state.memory_[p_target].history_;
+  notes.insert(notes.end(), p_state.guards_.begin(), p_state.guards_.end());
+  report_.findings_.push_back({p_at, p_rule, p_text, std::move(notes)});
+  if (p_rule != 6)
+  {
+    p_state.stop_ = true;
+  }
+}
+void Engine::Queue(State p_state)
+{
+  if (++paths_ > kStates || queue_.size() >= 16)
+  {
+    Gap("path limit");
+    report_.skipped_ = true;
+    return;
+  }
+  queue_.push_back(std::move(p_state));
+}
+void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vector<int> &p_args)
+{
+  const auto &fn = program_->at(p_id);
+  const auto base = static_cast<int>(p_state.slots_.size());
+  Frame frame{p_id, 0, p_destination, base, {}, {}};
+  frame.slots_.push_back(0);
+  for (int i = 0; i < fn.slots_; ++i)
+  {
+    frame.slots_.push_back(static_cast<int>(p_state.slots_.size()));
+    p_state.slots_.push_back({});
+  }
+  for (size_t i = 0; i < fn.parameters_.size(); ++i)
+  {
+    const auto &param = fn.parameters_[i];
+    const int slot = frame.slots_[param.slot_];
+    if (i >= p_args.size())
+    {
+      p_state.slots_[slot].predicate_ = p_state.next_predicate_++;
+      continue;
+    }
+    if (param.by_reference_)
+    {
+      frame.slots_[param.slot_] = p_args[i];
+      continue;
+    }
+    auto &source = p_state.slots_[p_args[i]];
+    p_state.slots_[slot] = source;
+    if (param.kind_ == Kind::Unique)
+    {
+      source = {};
+    }
+  }
+  p_state.frames_.push_back(std::move(frame));
+}
+void Engine::Free(State &p_state, Value p_value, Family p_family, const Location &p_at)
+{
+  if (!p_value.target_)
+  {
+    return;
+  }
+  auto &block = p_state.memory_[p_value.target_];
+  if (block.unknown_)
+  {
+    return;
+  }
+  if (block.freed_)
+  {
+    ReportBug(p_state, p_at, 3, "allocation released twice", p_value.target_);
+    return;
+  }
+  if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_ != 0)
+  {
+    ReportBug(p_state, p_at, 4, "release of a non-heap or interior address", p_value.target_);
+    return;
+  }
+  if (block.family_ == Family::Managed && !p_value.owns_)
+  {
+    ReportBug(p_state, p_at, 8, "manual delete of a shared managed object", p_value.target_);
+    return;
+  }
+  if (block.family_ != p_family)
+  {
+    ReportBug(p_state, p_at, 5, "allocation and release families differ", p_value.target_);
+    return;
+  }
+  if (!p_value.owns_ &&
+      std::ranges::any_of(p_state.slots_, [&](const Value &p_other)
+                          { return p_other.owns_ && p_other.target_ == p_value.target_; }))
+  {
+    ReportBug(p_state, p_at, 8, "manual release while a smart owner remains", p_value.target_);
+    return;
+  }
+  block.freed_ = true;
+  block.ended_ = true;
+  Remember(block, p_at, p_value.owns_ ? "last owner released the object" : "storage released here");
+}
+void Engine::Drop(State &p_state, int p_slot, const Location &p_at)
+{
+  const auto old = p_state.slots_[p_slot];
+  p_state.slots_[p_slot] = {};
+  if (!old.target_ || !old.owns_)
+  {
+    return;
+  }
+  auto &block = p_state.memory_[old.target_];
+  if (block.external_ || std::ranges::any_of(p_state.slots_, [&](const Value &p_v)
+                                             { return p_v.owns_ && p_v.group_ == old.group_; }))
+  {
+    Remember(block, p_at, "owner released, another holder may remain");
+    return;
+  }
+  Free(p_state, old, block.family_, p_at);
+}
+void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instruction &p_op)
+{
+  if (p_value.target_)
+  {
+    auto &block = p_state.memory_[p_value.target_];
+    if (!p_value.owns_)
+    {
+      if (block.freed_)
+      {
+        ReportBug(p_state, p_op.at_, 1, "adoption after release", p_value.target_);
+        return;
+      }
+      if (!block.unknown_ &&
+          std::ranges::any_of(p_state.slots_, [&](const Value &p_v)
+                              { return p_v.owns_ && p_v.target_ == p_value.target_; }))
+      {
+        ReportBug(p_state, p_op.at_, 8, "independent owners for one allocation", p_value.target_);
+        return;
+      }
+      if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_)
+      {
+        ReportBug(p_state, p_op.at_, 4, "owner would release an invalid address", p_value.target_);
+        return;
+      }
+      if (p_op.family_ != Family::None && p_op.family_ != block.family_ && !block.unknown_)
+      {
+        ReportBug(p_state, p_op.at_, 5, "smart pointer deleter does not match allocation",
+                  p_value.target_);
+        return;
+      }
+      p_value.group_ = p_state.next_group_++;
+    }
+    p_value.owns_ = true;
+    p_value.shared_ = p_op.kind_ == Kind::Shared;
+    Remember(block, p_op.at_, p_op.op_ == Op::Move ? "ownership moved" : "ownership acquired");
+  }
+  const auto old = p_state.slots_[p_slot];
+  p_state.slots_[p_slot] = p_value;
+  if (old.owns_)
+  {
+    p_state.slots_.push_back(old);
+    Drop(p_state, static_cast<int>(p_state.slots_.size() - 1), p_op.at_);
+    p_state.slots_.pop_back();
+  }
+}
+void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value p_old)
+{
+  if (p_op.number_ || p_op.op_ == Op::Resize)
+  {
+    State failure = p_state;
+    failure.slots_[p_out] = Value{.integer_ = 0, .failed_ = true};
+    failure.guards_.push_back({p_op.at_, "allocation returned null"});
+    Queue(std::move(failure));
+  }
+  if (p_op.op_ == Op::Resize)
+  {
+    Free(p_state, p_old, Family::C, p_op.at_);
+  }
+  const auto id = static_cast<int>(p_state.memory_.size());
+  p_state.memory_.push_back(Storage{
+      p_op.family_, false, false, false, false, false, {{p_op.at_, "storage acquired here"}}});
+  Value value{.target_ = id};
+  if (Owner(p_op.kind_))
+  {
+    SetOwner(p_state, p_out, value, p_op);
+  }
+  else
+  {
+    p_state.slots_[p_out] = value;
+  }
+}
+void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
+{
+  if (!p_value.target_)
+  {
+    return;
+  }
+  auto &block = p_state.memory_[p_value.target_];
+  block.transferred_ = true;
+  if (p_value.shared_ && p_value.owns_)
+  {
+    block.external_ = true;
+  }
+  if (p_opaque && !block.ended_)
+  {
+    block.unknown_ = true;
+  }
+}
+void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
+{
+  const auto &frame = p_state.frames_.back();
+  const auto &fn = program_->at(frame.function_);
+  const auto dest = frame.destination_;
+  const auto base = frame.base_;
+  p_state.frames_.pop_back();
+  p_state.slots_.resize(base);
+  if (p_result.target_ &&
+      (fn.result_ == Kind::Borrow || fn.result_ == Kind::Raw || fn.result_ == Kind::Reference))
+  {
+    const auto &block = p_state.memory_[p_result.target_];
+    if (block.ended_ && !block.unknown_)
+    {
+      ReportBug(p_state, p_op.at_, 2, "returned borrow outlives its target", p_result.target_);
+      return;
+    }
+  }
+  if (fn.result_ == Kind::Plain && p_result.target_)
+  {
+    p_result = {};
+  }
+  if (!p_state.frames_.empty())
+  {
+    p_state.slots_[dest] = p_result;
+    return;
+  }
+  Escape(p_state, p_result, false);
+  for (size_t i = 1; i < p_state.memory_.size(); ++i)
+  {
+    const auto &block = p_state.memory_[i];
+    if (block.family_ == Family::Stack || block.family_ == Family::Static || block.freed_ ||
+        block.external_ || block.transferred_ || block.unknown_)
+    {
+      continue;
+    }
+    ReportBug(p_state, block.history_.front().at_, 6, "allocation lost on exit",
+              static_cast<int>(i));
+  }
+}
+void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
+{
+  auto &value = p_state.slots_[p_source];
+  auto &frame = p_state.frames_.back();
+  if (value.target_ || value.integer_)
+  {
+    if (!value.target_ && !*value.integer_)
+    {
+      frame.pc_ = p_op.number_;
+    }
+    return;
+  }
+  if (!value.predicate_)
+  {
+    value.predicate_ = p_state.next_predicate_++;
+  }
+  const int key = value.predicate_;
+  if (p_state.conditions_.contains(key))
+  {
+    if (p_state.conditions_[key] == value.inverted_)
+    {
+      frame.pc_ = p_op.number_;
+    }
+    return;
+  }
+  State other = p_state;
+  other.frames_.back().pc_ = p_op.number_;
+  other.conditions_[key] = value.inverted_;
+  other.guards_.push_back({p_op.at_, "condition is false"});
+  Queue(std::move(other));
+  p_state.conditions_[key] = !value.inverted_;
+  p_state.guards_.push_back({p_op.at_, "condition is true"});
+}
+void Engine::Execute(State &p_state, const Instruction &p_op)
+{
+  auto &frame = p_state.frames_.back();
+  const int out = frame.slots_[p_op.out_], source = frame.slots_[p_op.a_],
+            right = frame.slots_[p_op.b_];
+  const Value a = p_state.slots_[source];
+  auto &slots = p_state.slots_;
+  if (trace_)
+  {
+    report_.events_.push_back(
+        std::format("{}:{} {} {}", p_op.at_.line_, p_op.at_.column_, p_op.text_,
+                    a.target_ ? p_state.memory_[a.target_].history_.front().at_.line_ : 0));
+  }
+  switch (p_op.op_)
+  {
+  case Op::Unknown:
+    slots[out] = Value{.predicate_ = p_state.next_predicate_++};
+    break;
+  case Op::Constant:
+  case Op::Null:
+    slots[out] = Value{.integer_ = p_op.number_};
+    break;
+  case Op::Allocate:
+  case Op::Resize:
+  case Op::Local:
+    Allocate(p_state, p_op, out, a);
+    break;
+  case Op::Copy:
+  case Op::Move:
+  case Op::Reset:
+    if (Owner(p_op.kind_))
+    {
+      if (out == source)
+      {
+        break;
+      }
+      SetOwner(p_state, out, a, p_op);
+      if (p_op.op_ == Op::Move && a.owns_)
+      {
+        slots[source] = Value{.integer_ = 0};
+      }
+    }
+    else
+    {
+      slots[out] = Borrow(a);
+    }
+    break;
+  case Op::Borrow:
+    slots[out] = Borrow(a);
+    if (a.target_)
+    {
+      Remember(p_state.memory_[a.target_], p_op.at_, "borrowed here");
+    }
+    break;
+  case Op::Offset:
+    slots[out] = Borrow(a);
+    slots[out].offset_ += p_op.number_;
+    break;
+  case Op::Use:
+    if (a.failed_)
+    {
+      ReportBug(p_state, p_op.at_, 7, "null allocation result used", 0);
+    }
+    else if (a.target_ && p_state.memory_[a.target_].ended_ && !p_state.memory_[a.target_].unknown_)
+    {
+      ReportBug(p_state, p_op.at_, 1, "access after lifetime end", a.target_);
+    }
+    break;
+  case Op::Release:
+    Free(p_state, a, p_op.family_, p_op.at_);
+    break;
+  case Op::Destroy:
+  case Op::EndObject:
+    if (a.target_ && p_state.memory_[a.target_].family_ != Family::Static)
+    {
+      auto &block = p_state.memory_[a.target_];
+      block.ended_ = true;
+      Remember(block, p_op.at_, "object lifetime ended");
+    }
+    break;
+  case Op::Drop:
+    Drop(p_state, source, p_op.at_);
+    break;
+  case Op::Detach:
+    slots[out] = Borrow(a);
+    slots[source] = Value{.integer_ = 0};
+    if (a.target_)
+    {
+      Remember(p_state.memory_[a.target_], p_op.at_, "ownership released to raw pointer");
+    }
+    break;
+  case Op::Swap:
+    std::swap(slots[source], slots[right]);
+    break;
+  case Op::Escape:
+    Escape(p_state, a, false);
+    break;
+  case Op::Call:
+    if (program_->contains(p_op.number_) && p_state.frames_.size() < kDepth)
+    {
+      std::vector<int> args;
+      for (auto arg : p_op.args_)
+      {
+        args.push_back(frame.slots_[arg]);
+      }
+      Enter(p_state, p_op.number_, out, args);
+      break;
+    }
+    [[fallthrough]];
+  case Op::Opaque:
+    Gap(p_op.op_ == Op::Call && program_->contains(p_op.number_) ? "call depth limit"
+                                                                 : "opaque call");
+    for (auto arg : p_op.args_)
+    {
+      Escape(p_state, slots[frame.slots_[arg]], true);
+    }
+    slots[out] = Value{.predicate_ = p_state.next_predicate_++};
+    break;
+  case Op::Branch:
+    Branch(p_state, p_op, source);
+    break;
+  case Op::Jump:
+    frame.pc_ = p_op.number_;
+    break;
+  case Op::Return:
+    Exit(p_state, p_op, a);
+    break;
+  case Op::Test:
+  {
+    const auto integer = a.target_ ? std::optional<std::int64_t>(1) : a.integer_;
+    if (integer)
+    {
+      const auto n = p_op.number_;
+      const bool test = p_op.text_ == "=="   ? *integer == n
+                        : p_op.text_ == "!=" ? *integer != n
+                        : p_op.text_ == "<"  ? *integer < n
+                        : p_op.text_ == "<=" ? *integer <= n
+                        : p_op.text_ == ">"  ? *integer > n
+                                             : *integer >= n;
+      slots[out] = Value{.integer_ = test};
+    }
+    else if (p_op.number_ == 0 && (p_op.text_ == "==" || p_op.text_ == "!="))
+    {
+      if (!slots[source].predicate_)
+      {
+        slots[source].predicate_ = p_state.next_predicate_++;
+      }
+      slots[out] = Value{.predicate_ = slots[source].predicate_,
+                         .inverted_ = a.inverted_ != (p_op.text_ == "==")};
+    }
+    else
+    {
+      slots[out] = Value{.predicate_ = p_state.next_predicate_++};
+      Gap("symbolic comparison");
+    }
+    break;
+  }
+  case Op::Add:
+    if (a.integer_)
+    {
+      slots[out] = Value{.integer_ = *a.integer_ + p_op.number_};
+    }
+    else
+    {
+      slots[out] = {};
+    }
+    break;
+  case Op::Gap:
+    Gap(p_op.text_);
+    if (p_op.number_)
+    {
+      report_.skipped_ = true;
+      p_state.stop_ = true;
+    }
+    break;
+  }
+}
+Report Engine::Run(int p_entry)
+{
+  State initial;
+  Enter(initial, p_entry, 0, {});
+  Queue(std::move(initial));
+  int steps = 0;
+  while (!queue_.empty() && !report_.skipped_)
+  {
+    auto state = std::move(queue_.front());
+    queue_.pop_front();
+    while (!state.stop_ && !state.frames_.empty() && !report_.skipped_)
+    {
+      auto &frame = state.frames_.back();
+      const auto &code = program_->at(frame.function_).code_;
+      if (state.slots_.size() > 24000 || state.memory_.size() > 4096)
+      {
+        Gap("storage limit");
+        report_.skipped_ = true;
+        break;
+      }
+      if (++steps > kSteps || ++frame.visits_[frame.pc_] > kVisits ||
+          frame.pc_ >= static_cast<int>(code.size()))
+      {
+        Gap(steps > kSteps ? "instruction limit" : "loop or control-flow limit");
+        report_.skipped_ = true;
+        break;
+      }
+      Execute(state, code[frame.pc_++]);
+    }
+  }
+  auto &findings = report_.findings_;
+  if (report_.skipped_)
+  {
+    findings.clear();
+  }
+  if (!report_.gaps_.empty())
+  {
+    std::erase_if(findings, [](const auto &p_f) { return p_f.rule_ == 6; });
+  }
+  std::ranges::sort(findings);
+  findings.erase(std::unique(findings.begin(), findings.end(),
+                             [](const Finding &p_l, const Finding &p_r)
+                             { return p_l.at_ == p_r.at_ && p_l.rule_ == p_r.rule_; }),
+                 findings.end());
+  return std::move(report_);
+}
+} // namespace
+Report Analyze(const Program &p_program, int p_entry, bool p_trace)
+{
+  return Engine(p_program, p_trace).Run(p_entry);
+}
+} // namespace cppcatch
