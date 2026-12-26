@@ -127,6 +127,11 @@ ExprPtr Strip(ExprPtr p_expr)
   }
   return p_expr;
 }
+struct CaptureParam
+{
+  const ValueDecl *decl_;
+  bool indirect_;
+};
 struct Cleanup
 {
   Slot slot_;
@@ -154,11 +159,12 @@ private:
   std::map<Slot, Slot> addresses_;
   Slot self_{};
   std::map<Slot, std::vector<Slot>> closures_;
-  std::map<const FunctionDecl *, std::vector<const ValueDecl *>> captures_;
+  std::map<const FunctionDecl *, std::vector<CaptureParam>> captures_;
   std::vector<const FunctionDecl *> pending_;
   bool InitializeWrapper(Slot p_base, const CXXConstructExpr &p_ctor);
   void Capture(const LambdaExpr &p_expr, Slot p_slot, bool p_temporary);
-  Slot Invoke(const CXXOperatorCallExpr &p_call);
+  Slot Invoke(const CXXOperatorCallExpr &p_call, bool p_bind);
+  Slot CallResult(Slot p_out, const CallExpr &p_call, bool p_bind);
   std::map<const Decl *, int> field_ids_;
   void InitializeRecord(Slot p_base, const CXXRecordDecl &p_type, const InitListExpr &p_init,
                         int p_depth = 0);
@@ -183,7 +189,7 @@ private:
   };
   Location At(SourceLocation p_location) const;
   void Scan(const DeclContext &p_context, int p_depth);
-  void BuildFunction(const FunctionDecl &p_decl);
+  void BuildFunction(const FunctionDecl &p_decl, bool p_root = true);
   int Id(const FunctionDecl &p_decl);
   int Pc() const
   {
@@ -484,7 +490,7 @@ void Lower::Capture(const LambdaExpr &p_expr, Slot p_slot, bool p_temporary)
     return;
   }
   auto &args = closures_[p_slot];
-  std::vector<const ValueDecl *> params;
+  std::vector<CaptureParam> params;
   auto init = p_expr.capture_init_begin();
   for (const auto &capture : p_expr.captures())
   {
@@ -502,19 +508,24 @@ void Lower::Capture(const LambdaExpr &p_expr, Slot p_slot, bool p_temporary)
       Gap(at, "unsupported lambda capture");
       return;
     }
-    params.push_back(var);
-    const auto source = ExprSlot(expr);
     if (capture.getCaptureKind() == LCK_ByRef)
     {
-      if (!isa<DeclRefExpr>(Strip(expr)))
+      const auto *ref = dyn_cast<DeclRefExpr>(Strip(expr));
+      if (!ref || !slots_.contains(ref->getDecl()))
       {
         Gap(at, "unsupported lambda capture");
         return;
       }
+      // Capturing a reference binds it. Only a read inside the body uses it.
+      const auto source = slots_.at(ref->getDecl());
+      const bool indirect = references_.contains(source);
+      params.push_back({var, indirect});
       args.push_back(source);
-      args.push_back(addresses_.contains(source) ? addresses_.at(source) : Unknown(at));
+      args.push_back(indirect ? source : ExprSlot(expr, true));
       continue;
     }
+    params.push_back({var, false});
+    const auto source = ExprSlot(expr);
     const auto slot = Fresh();
     Assign(slot, source, expr, kind, at);
     Address(slot, at, p_temporary);
@@ -530,7 +541,31 @@ void Lower::Capture(const LambdaExpr &p_expr, Slot p_slot, bool p_temporary)
     pending_.push_back(fn);
   }
 }
-Slot Lower::Invoke(const CXXOperatorCallExpr &p_call)
+Slot Lower::CallResult(Slot p_out, const CallExpr &p_call, bool p_bind)
+{
+  const auto *fn = p_call.getDirectCallee();
+  const auto kind = Classify(p_call.getType());
+  if (!fn || !fn->getReturnType()->isReferenceType())
+  {
+    if (IsOwner(kind))
+    {
+      temps_.push_back({p_out, Op::Drop});
+    }
+    else if (kind == Kind::String && fn)
+    {
+      temps_.push_back({p_out, Op::Destroy});
+    }
+    return p_out;
+  }
+  if (!p_bind && (IsOwner(kind) || kind == Kind::Raw || kind == Kind::Borrow))
+  {
+    const auto slot = Fresh();
+    Emit(Op::IndirectOwner, p_call.getExprLoc(), slot, p_out);
+    return slot;
+  }
+  return p_out;
+}
+Slot Lower::Invoke(const CXXOperatorCallExpr &p_call, bool p_bind)
 {
   const auto at = p_call.getExprLoc();
   const auto *fn = p_call.getDirectCallee();
@@ -551,25 +586,23 @@ Slot Lower::Invoke(const CXXOperatorCallExpr &p_call)
     return Unknown(at);
   }
   auto args = closures_.at(closure);
+  unsigned effects = 0;
+  // The closure expression precedes the call arguments in C++17 and later.
   for (unsigned i = 1; i < p_call.getNumArgs(); ++i)
   {
-    args.push_back(ExprSlot(p_call.getArg(i)));
+    const auto *arg = p_call.getArg(i);
+    effects += arg->HasSideEffects(*context_);
+    args.push_back(ExprSlot(arg));
   }
-  const auto kind = Classify(p_call.getType());
-  const auto result = Temp(kind);
-  if (kind == Kind::String && !fn->getReturnType()->isReferenceType())
-  {
-    temps_.push_back({result, Op::Destroy});
-  }
-  if (std::ranges::count_if(p_call.arguments(), [&](const Expr *p_arg)
-                            { return p_arg->HasSideEffects(*context_); }) > 1)
+  if (effects > 1)
   {
     Gap(at, "unspecified argument evaluation order");
   }
+  const auto result = Fresh();
   auto &op = Emit(Op::Call, at, result);
   op.number_ = Id(*fn);
   op.args_ = std::move(args);
-  return result;
+  return CallResult(result, p_call, p_bind);
 }
 void Lower::Declare(const VarDecl &p_decl)
 {
@@ -878,7 +911,8 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     const auto right = ExprSlot(rhs);
     const auto *indirect = dyn_cast<UnaryOperator>(Strip(lhs));
     const bool dereference = indirect && indirect->getOpcode() == UO_Deref;
-    const auto left = dereference ? ExprSlot(indirect->getSubExpr()) : ExprSlot(lhs);
+    const bool returned_slot = lhs->getType()->isPointerType() && isa<CallExpr>(Strip(lhs));
+    const auto left = dereference ? ExprSlot(indirect->getSubExpr()) : ExprSlot(lhs, returned_slot);
     if (dereference)
     {
       Emit(Op::Use, at, 0, left);
@@ -1023,11 +1057,19 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       Gap(at, "escaping closure", !closures_[slot].empty());
       return Unknown(at);
     }
+    const auto kind = Classify(expr->getType());
+    if (p_bind && !addresses_.contains(slot) && !global_.contains(slot) &&
+        (IsOwner(kind) || kind == Kind::Raw || kind == Kind::Borrow))
+    {
+      const auto address = Fresh();
+      Emit(Op::FieldAddress, at, address, 0, slot);
+      return address;
+    }
     if (!p_bind && references_.contains(slot))
     {
       Emit(Op::Use, at, 0, slot);
     }
-    if ((p_bind || (expr->getType()->isRecordType() && Classify(expr->getType()) == Kind::Plain)) &&
+    if ((p_bind || (expr->getType()->isRecordType() && kind == Kind::Plain)) &&
         addresses_.contains(slot))
     {
       return addresses_[slot];
@@ -1352,7 +1394,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       op && op->getOperator() == OO_Call && op->getNumArgs() && callee &&
       isa<CXXMethodDecl>(callee) && cast<CXXMethodDecl>(callee)->getParent()->isLambda())
   {
-    return Invoke(*op);
+    return Invoke(*op, p_bind);
   }
   const auto name = callee ? callee->getNameAsString() : std::string{};
   const bool standard = callee && callee->isInStdNamespace();
@@ -1366,10 +1408,10 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       owner_type == Kind::Plain ||
       (owner_type == Kind::Raw &&
        Classify(Strip(object)->getType()->getPointeeType()) == Kind::Plain);
-  const bool visible =
-      callee && !standard &&
-      ((!method && !member) || (method && member && !method->isVariadic() && !method->isVirtual() &&
-                                !method->isStatic() && method->hasBody() && record_receiver));
+  const bool visible = callee && !standard &&
+                       ((!member && (!method || method->isStatic())) ||
+                        (method && member && !method->isVariadic() && !method->isVirtual() &&
+                         !method->isStatic() && method->hasBody() && record_receiver));
   std::vector<Slot> args;
   for (const auto *arg : p_call.arguments())
   {
@@ -1484,7 +1526,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       }
     }
   }
-  if (member && object)
+  if (member && object && (!method || !method->isStatic()))
   {
     if (isa_and_nonnull<CXXDestructorDecl>(callee))
     {
@@ -1546,11 +1588,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
     }
     args.push_back(receiver);
   }
-  const auto out = Temp(kind);
-  if (kind == Kind::String && callee && !callee->getReturnType()->isReferenceType())
-  {
-    temps_.push_back({out, Op::Destroy});
-  }
+  const auto out = Fresh();
   if (p_call.getNumArgs() > 1 &&
       std::ranges::count_if(p_call.arguments(), [&](const Expr *p_arg)
                             { return p_arg->HasSideEffects(*context_); }) > 1)
@@ -1569,12 +1607,22 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
     Gap(at, "external scalar call", false);
     return out;
   }
+  if (visible && method)
+  {
+    const auto *definition = method->getDefinition();
+    if (definition && !definition->isDependentContext() &&
+        !context_->getSourceManager().isInSystemHeader(definition->getLocation()) &&
+        !program_.contains(Id(*definition)))
+    {
+      pending_.push_back(definition);
+    }
+  }
   auto &op = Emit(visible ? Op::Call : Op::Opaque, at, out);
   op.number_ = visible ? Id(*callee) : 0;
   op.args_ = std::move(args);
-  return out;
+  return CallResult(out, p_call, p_bind);
 }
-void Lower::BuildFunction(const FunctionDecl &p_decl)
+void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
 {
   const auto id = Id(p_decl);
   if (program_.contains(id))
@@ -1584,8 +1632,9 @@ void Lower::BuildFunction(const FunctionDecl &p_decl)
   fn_ = &program_[id];
   fn_->at_ = At(p_decl.getLocation());
   fn_->name_ = p_decl.getQualifiedNameAsString();
-  fn_->root_ = headers || context_->getSourceManager().isWrittenInMainFile(
-                              context_->getSourceManager().getExpansionLoc(p_decl.getLocation()));
+  fn_->root_ = p_root &&
+               (headers || context_->getSourceManager().isWrittenInMainFile(
+                               context_->getSourceManager().getExpansionLoc(p_decl.getLocation())));
   closures_.clear();
   slots_.clear();
   addresses_.clear();
@@ -1600,11 +1649,14 @@ void Lower::BuildFunction(const FunctionDecl &p_decl)
   result_ = Fresh();
   if (captures_.contains(&p_decl))
   {
-    fn_->root_ = false;
-    for (const auto *capture : captures_.at(&p_decl))
+    for (const auto &[capture, indirect] : captures_.at(&p_decl))
     {
       const auto slot = Fresh();
       slots_[capture] = slot;
+      if (indirect)
+      {
+        references_.insert(slot);
+      }
       // The captured value and the address of its storage have different lifetimes.
       fn_->parameters_.push_back({slot, Classify(capture->getType()), true});
       const auto address = Fresh();
@@ -1705,7 +1757,7 @@ Program Lower::Build()
   Scan(*context_->getTranslationUnitDecl(), 0);
   for (size_t i = 0; i < pending_.size(); ++i)
   {
-    BuildFunction(*pending_[i]);
+    BuildFunction(*pending_[i], false);
   }
   return std::move(program_);
 }

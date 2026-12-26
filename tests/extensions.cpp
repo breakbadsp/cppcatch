@@ -261,3 +261,215 @@ int PointerReceiver()
   delete box;
   return n;
 } // CC001
+struct RawHolder
+{
+  int *ptr;
+  void Set(int *p)
+  {
+    ptr = p;
+  } // ok
+};
+void SetPtr(RawHolder &out, int *p)
+{
+  out.ptr = p;
+} // ok
+void StaticThroughMethod()
+{
+  static RawHolder h;
+  h.Set(new int(1));
+} // ok
+void StaticThroughHelper()
+{
+  static RawHolder h;
+  SetPtr(h, new int(1));
+} // ok
+struct Node
+{
+  Node *next;
+  int *data;
+};
+void NestedStore(Node &out)
+{
+  out.next = new Node{nullptr, new int(1)};
+} // ok
+Node *ReturnCycle()
+{
+  auto *p = new Node{nullptr, new int(1)};
+  p->next = p;
+  return p;
+} // ok
+void LostChild()
+{
+  auto *p = new Node{nullptr, new int(1)};
+  delete p;
+} // CC006
+struct OwnerBox
+{
+  std::unique_ptr<int> owner;
+  std::unique_ptr<int> &Owner()
+  {
+    return owner;
+  } // ok
+};
+int RefReturnReset()
+{
+  OwnerBox b;
+  int *q = new int(5);
+  b.Owner().reset(q);
+  return *q;
+} // ok
+int RefReturnStale()
+{
+  OwnerBox b;
+  int *q = new int(5);
+  b.Owner().reset(q);
+  b.owner.reset();
+  return *q;
+} // CC001
+int LambdaOwnerReference()
+{
+  std::unique_ptr<int> owner;
+  int *q = new int(5);
+  [&owner]() -> std::unique_ptr<int> & { return owner; }().reset(q);
+  return *q;
+} // ok
+int LambdaOwnerMutation()
+{
+  auto owner = std::make_shared<int>(5);
+  int *q = owner.get();
+  auto get = [&owner]() -> std::shared_ptr<int> & { return owner; };
+  get().reset();
+  return *q;
+} // CC001
+int CaptureRefToHeap()
+{
+  int *p = new int(7);
+  int &r = *p;
+  auto f = [&r]() { return r; };
+  delete p;
+  return f();
+} // CC001
+int CaptureRefAddress()
+{
+  const int *out;
+  {
+    int n = 3;
+    int &r = n;
+    auto f = [&r]() { return &r; };
+    out = f();
+  }
+  return *out;
+} // CC001
+int UnusedRef()
+{
+  int *p = new int(7);
+  int &r = *p;
+  delete p;
+  auto f = [&r]() { return 0; };
+  return f();
+} // ok
+int CopyOfReference()
+{
+  int *p = new int(7);
+  int &r = *p;
+  auto f = [r]() { return r; };
+  delete p;
+  return f();
+} // ok
+struct Util
+{
+  static void Free(int *p)
+  {
+    delete p;
+  } // ok
+};
+int StaticMethodCall()
+{
+  int *p = new int(1);
+  Util::Free(p);
+  return *p;
+} // CC001
+int StaticThroughInstance()
+{
+  Util u;
+  int *p = new int(1);
+  u.Free(p);
+  return *p;
+} // CC001
+struct Reader
+{
+  int x;
+  int Get() const
+  {
+    return x;
+  } // ok
+};
+int BugAfterGet(Reader *box)
+{
+  int *p = new int(1);
+  delete p;
+  int v = box->Get();
+  return *p + v;
+} // partial:unknown receiver+CC001
+int SequencedClosure()
+{
+  auto p = std::make_unique<int>(5);
+  auto *r = p.get();
+  int x = [q = std::move(p)](int *v)
+  {
+    delete v;
+    return *q;
+  }(new int(2));
+  return *r + x;
+} // CC001
+template <typename T> struct TemplateWrapper
+{
+  T *ptr;
+  explicit TemplateWrapper(T *p) : ptr(p)
+  {
+  }
+  void Clear()
+  {
+    delete ptr;
+    ptr = nullptr;
+  }
+  ~TemplateWrapper()
+  {
+    Clear();
+  }
+};
+int TemplateCleanup()
+{
+  int *p = new int(3);
+  {
+    TemplateWrapper<int> w(p);
+  }
+  return *p;
+} // CC001
+struct PointerField
+{
+  int *value;
+  int *&Ref()
+  {
+    return value;
+  } // ok
+};
+int WriteReturnedReference()
+{
+  PointerField b{};
+  int *p = new int(9);
+  b.Ref() = p;
+  delete b.value;
+  return *p;
+} // CC001
+std::unique_ptr<int> &ForwardOwner(std::unique_ptr<int> &owner)
+{
+  return owner;
+} // ok
+int ForwardedOwner()
+{
+  auto owner = std::make_unique<int>(2);
+  auto p = owner.get();
+  ForwardOwner(owner).reset();
+  return *p;
+} // CC001

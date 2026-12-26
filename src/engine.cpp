@@ -105,6 +105,7 @@ private:
   void Drop(State &p_state, int p_slot, const Location &p_at);
   void SetOwner(State &p_state, int p_slot, Value p_value, const Instruction &p_op);
   void Escape(State &p_state, Value p_value, bool p_opaque);
+  void EscapeFields(State &p_state);
   void Branch(State &p_state, const Instruction &p_op, int p_source);
 };
 
@@ -383,6 +384,38 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
         slot, Value{.predicate_ = p_state.next_predicate_++, .deleter_ = slot.deleter_});
   }
 }
+void Engine::EscapeFields(State &p_state)
+{
+  // Resolve reachability at exit, after helper writes and local cleanups. Each
+  // live allocation joins the worklist at most once, even for cyclic records.
+  std::vector<size_t> reachable;
+  for (size_t i = 1; i < p_state.memory_.size(); ++i)
+  {
+    auto &block = p_state.memory_[i];
+    if (block.family_ == Family::External || block.family_ == Family::Static || block.transferred_)
+    {
+      block.transferred_ = true;
+      reachable.push_back(i);
+    }
+  }
+  for (size_t i = 0; i < reachable.size(); ++i)
+  {
+    const auto &block = p_state.memory_[reachable[i]];
+    if (block.ended_)
+    {
+      continue;
+    }
+    for (const auto &[id, field] : block.fields_)
+    {
+      const auto value = p_state.slots_[field];
+      if (value.target_ && !p_state.memory_[value.target_].transferred_)
+      {
+        Escape(p_state, value, false);
+        reachable.push_back(value.target_);
+      }
+    }
+  }
+}
 void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
 {
   const auto &frame = p_state.frames_.back();
@@ -434,16 +467,7 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     return;
   }
   Escape(p_state, p_result, false);
-  for (const auto &block : p_state.memory_)
-  {
-    if (block.family_ == Family::External)
-    {
-      for (const auto &[id, field] : block.fields_)
-      {
-        Escape(p_state, p_state.slots_[field], false);
-      }
-    }
-  }
+  EscapeFields(p_state);
   for (size_t i = 1; i < p_state.memory_.size(); ++i)
   {
     const auto &block = p_state.memory_[i];
@@ -621,10 +645,16 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Resize:
   case Op::Local:
     // Direct calls bind the receiver and references to their actual arguments.
-    if (p_op.family_ != Family::External || p_state.frames_.size() == 1)
+    if (p_op.family_ == Family::External && p_state.frames_.size() > 1)
     {
-      Allocate(p_state, p_op, out, a);
+      const auto &receiver = slots[out];
+      if (receiver.target_ || receiver.integer_ || receiver.failed_)
+      {
+        break;
+      }
+      Gap("unknown receiver");
     }
+    Allocate(p_state, p_op, out, a);
     break;
   case Op::Copy:
   case Op::Move:
