@@ -80,6 +80,8 @@ struct Instruction
   Location at_{};
   Slot out_{}, a_{}, b_{};
   int number_{};
+  int bytes_{};
+  Slot extent_{};
   Kind kind_{};
   Family family_{};
   std::string text_{};

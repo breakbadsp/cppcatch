@@ -65,7 +65,7 @@ class Benchmark(unittest.TestCase):
         before = self.run_tool(self.result([(2, "CC003")]))
         after = self.run_tool(self.result([(2, "CC003"), (10, "CC001")]))
         group = summary([after])
-        self.assertEqual(group["counts"]["wrong_gap"], 1)
+        self.assertEqual(group["counts"].get("wrong_gap", 0), 1)
         self.assertEqual(group["rules"]["CC001"]["fp"], 1)
         self.assertEqual(group["precision"], 0.5)
         changes = compare({"units": [after]}, {"units": [before]})
@@ -102,13 +102,22 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(self.run_tool(self.result([]))["error"], "missing function")
 
     def test_analyzer(self):
-        sample, = fixtures()
-        row = measure(binary, sample, 2, 30)
-        self.assertNotIn("error", row)
-        group = summary([row])
-        self.assertEqual(group["precision"], 1)
-        self.assertEqual(group["recall"], 1)
-        self.assertEqual(group["counts"]["wrong_gap"], 0)
+        for suite in ("fixtures", "bounds", "races"):
+            with self.subTest(suite=suite):
+                sample, = fixtures(suite)
+                row = measure(binary, sample, 2, 30)
+                self.assertNotIn("error", row)
+                group = summary([row])
+                self.assertEqual(group["precision"], 1)
+                self.assertEqual(group["recall"], 1)
+                self.assertEqual(group["counts"].get("wrong_gap", 0), 0)
+                self.assertEqual(group["counts"].get("inconclusive_safe", 0), 0)
+                self.assertEqual(group["counts"]["incidental"], 0)
+                self.assertEqual(group["counts"]["unlabelled"], 0)
+                for finding in row["report"]["findings"]:
+                    if finding["rule"] == "CC010":
+                        self.assertGreaterEqual(len(finding["notes"]), 2)
+                        self.assertIn("conflicting", finding["notes"][0]["message"])
 
 
 if __name__ == "__main__":

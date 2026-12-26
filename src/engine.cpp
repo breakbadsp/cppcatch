@@ -27,6 +27,7 @@ struct Value
   bool inverted_{};
   Family deleter_{};
   Slot member_{};
+  int case_source_{};
 };
 struct Storage
 {
@@ -35,6 +36,7 @@ struct Storage
   std::vector<Note> history_;
   std::map<int, int> fields_{};
   int binding_{};
+  std::optional<std::int64_t> bytes_{};
 };
 struct Frame
 {
@@ -52,6 +54,7 @@ struct State
   std::vector<Value> slots_{{}};
   std::vector<Storage> memory_{{}};
   std::map<int, bool> conditions_;
+  std::map<std::pair<int, int>, int> cases_;
   std::vector<Note> guards_;
   int next_group_{1};
   int next_predicate_{1};
@@ -338,6 +341,16 @@ void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value 
   const auto id = static_cast<int>(p_state.memory_.size());
   p_state.memory_.push_back(Storage{
       p_op.family_, false, false, false, false, false, {{p_op.at_, "storage acquired here"}}});
+  if (p_op.bytes_ > 0)
+  {
+    const auto count = p_op.extent_
+                           ? p_state.slots_[p_state.frames_.back().slots_[p_op.extent_]].integer_
+                           : std::optional<std::int64_t>(1);
+    if (count && *count >= 0 && *count <= INT32_MAX)
+    {
+      p_state.memory_.back().bytes_ = *count * p_op.bytes_;
+    }
+  }
   Value value{.target_ = id};
   if (Owner(p_op.kind_))
   {
@@ -511,6 +524,10 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
   other.guards_.push_back({p_op.at_, "condition is false"});
   Queue(std::move(other));
   p_state.conditions_[key] = !value.inverted_;
+  if (value.case_source_)
+  {
+    p_state.conditions_[value.case_source_] = true;
+  }
   p_state.guards_.push_back({p_op.at_, "condition is true"});
 }
 void Engine::Execute(State &p_state, const Instruction &p_op)
@@ -685,9 +702,19 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   case Op::Offset:
     slots[out] = Borrow(a);
-    slots[out].offset_ += p_op.number_;
+    if (__builtin_add_overflow(a.offset_,
+                               static_cast<std::int64_t>(p_op.number_) * std::max(1, p_op.bytes_),
+                               &slots[out].offset_))
+    {
+      Gap("pointer offset overflow");
+      report_.skipped_ = true;
+    }
     break;
   case Op::Use:
+    if (p_op.extent_ && slots[frame.slots_[p_op.extent_]].integer_ == 0)
+    {
+      break;
+    }
     if (a.failed_)
     {
       ReportBug(p_state, p_op.at_, 7, "null allocation result used", 0);
@@ -695,6 +722,27 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     else if (a.target_ && p_state.memory_[a.target_].ended_ && !p_state.memory_[a.target_].unknown_)
     {
       ReportBug(p_state, p_op.at_, 1, "access after lifetime end", a.target_);
+    }
+    else if (a.target_ && !a.member_ && (p_op.bytes_ || p_op.extent_))
+    {
+      const auto &block = p_state.memory_[a.target_];
+      const auto index = right ? slots[right].integer_ : std::optional<std::int64_t>(0);
+      const auto width = p_op.extent_ ? slots[frame.slots_[p_op.extent_]].integer_
+                                      : std::optional<std::int64_t>(p_op.bytes_);
+      if (block.unknown_ || !block.bytes_ || !index || !width || *width <= 0 ||
+          *index > INT32_MAX || *index < INT32_MIN)
+      {
+        break;
+      }
+      std::int64_t offset{};
+      if (!__builtin_add_overflow(a.offset_, *index * p_op.bytes_, &offset) &&
+          (offset < 0 || offset > *block.bytes_ - *width))
+      {
+        ReportBug(p_state, p_op.at_, 9,
+                  std::format("{}-byte access at offset {} exceeds {}-byte allocation", *width,
+                              offset, *block.bytes_),
+                  a.target_);
+      }
     }
     break;
   case Op::Release:
@@ -763,13 +811,53 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     if (integer)
     {
       const auto n = p_op.number_;
-      const bool test = p_op.text_ == "=="   ? *integer == n
-                        : p_op.text_ == "!=" ? *integer != n
-                        : p_op.text_ == "<"  ? *integer < n
-                        : p_op.text_ == "<=" ? *integer <= n
-                        : p_op.text_ == ">"  ? *integer > n
-                                             : *integer >= n;
+      const bool test = (p_op.text_ == "==" || p_op.text_ == "case") ? *integer == n
+                        : p_op.text_ == "!="                         ? *integer != n
+                        : p_op.text_ == "<"                          ? *integer < n
+                        : p_op.text_ == "<="                         ? *integer <= n
+                        : p_op.text_ == ">"                          ? *integer > n
+                                                                     : *integer >= n;
       slots[out] = Value{.integer_ = test};
+    }
+    else if (p_op.text_ == "case")
+    {
+      if (!slots[source].predicate_)
+      {
+        slots[source].predicate_ = p_state.next_predicate_++;
+      }
+      const auto predicate = slots[source].predicate_;
+      if (p_op.number_ == 0)
+      {
+        slots[out] = Value{.predicate_ = predicate, .inverted_ = !a.inverted_};
+        break;
+      }
+      if (p_state.conditions_.contains(predicate) &&
+          p_state.conditions_.at(predicate) == a.inverted_)
+      {
+        slots[out] = Value{.integer_ = 0};
+        break;
+      }
+      bool matched = false;
+      for (auto it = p_state.cases_.lower_bound({predicate, INT32_MIN});
+           it != p_state.cases_.end() && it->first.first == predicate; ++it)
+      {
+        if (p_state.conditions_.contains(it->second) && p_state.conditions_.at(it->second))
+        {
+          slots[out] = Value{.integer_ = it->first.second == p_op.number_};
+          matched = true;
+          break;
+        }
+      }
+      if (matched)
+      {
+        break;
+      }
+      auto &key = p_state.cases_[{predicate, p_op.number_}];
+      if (!key)
+      {
+        key = p_state.next_predicate_++;
+      }
+      slots[out] = Value{.predicate_ = key, .case_source_ = predicate};
     }
     else if (p_op.number_ == 0 && (p_op.text_ == "==" || p_op.text_ == "!="))
     {

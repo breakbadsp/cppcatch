@@ -47,19 +47,34 @@ def invoke(binary, case, timeout):
                 raise ValueError("invalid coverage")
             if (fn["status"] == "complete") == bool(fn["reasons"]):
                 raise ValueError("inconsistent coverage and reasons")
+        for row in data.get("race_coverage", []):
+            location(row)
+            if row["status"] not in {"checked", "unsupported"} or not isinstance(row["reason"], str):
+                raise ValueError("invalid race coverage")
+            if (row["status"] == "checked") == bool(row["reason"]):
+                raise ValueError("inconsistent race coverage")
         for bug in data["findings"]:
             location(bug)
-            if not re.fullmatch(r"CC00[1-8]", bug["rule"]):
+            if not re.fullmatch(r"CC0(?:0[1-9]|10)", bug["rule"]):
                 raise ValueError("invalid rule")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"error": "malformed", "detail": str(exc)}
     return {"report": data, "ms": duration}
 
 
+def functions_for(group, report):
+    if group != "races":
+        return report.get("functions", [])
+    return [dict(name=row["name"], at=row["at"],
+                 status="complete" if row["status"] == "checked" else "partial",
+                 reasons=[row["reason"]] if row["reason"] else [])
+            for row in report.get("race_coverage", [])]
+
+
 def score(case, report):
     """Match by source extent. Never infer accuracy from the absence of output."""
     functions = defaultdict(list)
-    for function in report["functions"]:
+    for function in functions_for(case.group, report):
         file, line, _ = location(function)
         if file == case.source:
             functions[line].append(function)
@@ -136,7 +151,9 @@ def summary(rows):
         if "error" in row:
             errors[row["error"]] += 1
         report = row.get("report", {})
-        for function in report.get("functions", []):
+        for race in report.get("race_coverage", []):
+            counts["race_" + race["status"]] += 1
+        for function in functions_for(row["group"], report):
             counts[function["status"]] += 1
             reasons.update(set(function["reasons"]))
         counts["findings"] += len(report.get("findings", []))
@@ -197,7 +214,7 @@ def compare(current, previous):
 
         def outcomes(unit):
             values = {}
-            for f in unit.get("report", {}).get("functions", []):
+            for f in functions_for(unit["group"], unit.get("report", {})):
                 name = f"{f['name']}@{f['at']}"
                 values.setdefault(name, []).append((f["status"], f["reasons"]))
             return values
@@ -232,7 +249,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build/cppcatch")
     parser.add_argument("--output", type=Path, default=ROOT / "build/benchmark.json")
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("--suite", nargs="+", choices=["fixtures", "extensions", "juliet", "projects", "history", "database", "compatibility"],
+    parser.add_argument("--suite", nargs="+", choices=["fixtures", "extensions", "bounds", "races", "juliet", "projects", "history", "database", "compatibility"],
                         default=["fixtures"])
     parser.add_argument("--root", type=Path, default=Path.home() / "src")
     parser.add_argument("--juliet", type=Path, default=ROOT / "build/juliet.zip")
@@ -251,6 +268,7 @@ def main():
     rows = []
     with tempfile.TemporaryDirectory() as work:
         sources = {"fixtures": fixtures, "extensions": lambda: fixtures("extensions"),
+                   "bounds": lambda: fixtures("bounds"), "races": lambda: fixtures("races"),
                    "juliet": lambda: juliet(args.juliet, Path(work)/"juliet"),
                    "projects": lambda: projects(args.root.resolve()),
                    "compatibility": lambda: compatibility(args.root.resolve()),
@@ -286,7 +304,7 @@ def main():
             if previous:
                 display = percent(previous["groups"][name][key]) + " -> " + display
             metrics.append(f"{key} {display}")
-            labelled = name in {"fixtures", "extensions", "juliet", "history"}
+            labelled = name in {"fixtures", "extensions", "bounds", "races", "juliet", "history"}
             if (key == "coverage" or labelled) and (value is None or value < minimum):
                 group["unmet_targets"].append(key)
                 failed |= args.gate

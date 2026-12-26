@@ -49,8 +49,9 @@ def fixture_labels(path):
 
 
 def fixtures(group="fixtures"):
-    source = ROOT / "tests" / ("cases.cpp" if group == "fixtures" else "extensions.cpp")
-    yield Case(group, source.name, source, labels=fixture_labels(source))
+    source = ROOT / "tests" / ("cases.cpp" if group == "fixtures" else group + ".cpp")
+    yield Case(group, source.name, source, labels=fixture_labels(source),
+               target="CC010" if group == "races" else "")
 
 
 def juliet(archive, directory):
