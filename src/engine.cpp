@@ -4,6 +4,7 @@
 #include <deque>
 #include <format>
 #include <optional>
+#include <utility>
 
 namespace cppcatch
 {
@@ -25,6 +26,7 @@ struct Value
   int predicate_{};
   bool inverted_{};
   Family deleter_{};
+  Slot member_{};
 };
 struct Storage
 {
@@ -176,7 +178,8 @@ void Engine::Free(State &p_state, Value p_value, Family p_family, const Location
     ReportBug(p_state, p_at, 3, "allocation released twice", p_value.target_);
     return;
   }
-  if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_ != 0)
+  if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_ != 0 ||
+      p_value.member_)
   {
     ReportBug(p_state, p_at, 4, "release of a non-heap or interior address", p_value.target_);
     return;
@@ -257,6 +260,10 @@ void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instructi
   {
     p_value.deleter_ = p_op.family_;
   }
+  if (p_op.kind_ == Kind::Unique && !p_value.target_ && p_value.deleter_ == Family::None)
+  {
+    p_value.deleter_ = old.deleter_;
+  }
   if (p_value.target_)
   {
     auto &block = p_state.memory_[p_value.target_];
@@ -274,7 +281,8 @@ void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instructi
         ReportBug(p_state, p_op.at_, 8, "independent owners for one allocation", p_value.target_);
         return;
       }
-      if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_)
+      if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_ ||
+          p_value.member_)
       {
         ReportBug(p_state, p_op.at_, 4, "owner would release an invalid address", p_value.target_);
         return;
@@ -339,19 +347,38 @@ void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value 
 }
 void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
 {
-  if (!p_value.target_)
+  // An opaque callee can replace a slot via its address. Forget the slot,
+  // while leaving any already-dead object dead for its other aliases.
+  for (int depth = 0; p_value.target_; ++depth)
   {
-    return;
-  }
-  auto &block = p_state.memory_[p_value.target_];
-  block.transferred_ = true;
-  if (p_value.shared_ && p_value.owns_)
-  {
-    block.external_ = true;
-  }
-  if (p_opaque && !block.ended_)
-  {
-    block.unknown_ = true;
+    if (depth >= 32)
+    {
+      Gap("escape depth");
+      report_.skipped_ = true;
+      return;
+    }
+    auto &block = p_state.memory_[p_value.target_];
+    block.transferred_ = true;
+    if (p_value.shared_ && p_value.owns_)
+    {
+      block.external_ = true;
+    }
+    if (!p_opaque || block.ended_)
+    {
+      return;
+    }
+    const auto binding = p_value.member_ ? p_value.member_ : block.binding_;
+    if (!p_value.member_)
+    {
+      block.unknown_ = true;
+    }
+    if (!binding || p_value.offset_)
+    {
+      return;
+    }
+    auto &slot = p_state.slots_[binding];
+    p_value = std::exchange(
+        slot, Value{.predicate_ = p_state.next_predicate_++, .deleter_ = slot.deleter_});
   }
 }
 void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
@@ -464,23 +491,40 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       p_state.memory_[a.target_].binding_ = right;
     }
     break;
+  case Op::FieldAddress:
+    slots[out] = Borrow(a);
+    slots[out].member_ = right;
+    break;
+  case Op::IndirectOwner:
   case Op::Load:
   {
     const auto &block = p_state.memory_[a.target_];
-    if (block.binding_ && !a.offset_ && !block.unknown_)
+    const auto binding = a.member_ ? a.member_ : block.binding_;
+    if (binding && !a.offset_ && !block.unknown_)
     {
-      slots[out] = Borrow(slots[block.binding_]);
+      if (p_op.op_ == Op::IndirectOwner)
+      {
+        frame.slots_[p_op.out_] = binding;
+      }
+      else
+      {
+        slots[out] = Borrow(slots[binding]);
+      }
     }
     else
     {
       slots[out] = {};
       Gap("indirect load");
+      if (p_op.op_ == Op::IndirectOwner)
+      {
+        report_.skipped_ = true;
+      }
     }
     break;
   }
   case Op::Store:
   {
-    const auto binding = p_state.memory_[a.target_].binding_;
+    const auto binding = a.member_ ? a.member_ : p_state.memory_[a.target_].binding_;
     if (binding && !a.offset_)
     {
       slots[binding] = Borrow(slots[right]);
@@ -511,6 +555,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   }
   case Op::CopyFields:
   {
+    if (p_op.number_ && p_state.frames_.size() == 1 && !a.target_)
+    {
+      break;
+    }
     if (!a.target_ || !slots[out].target_)
     {
       Gap("unknown record copy");

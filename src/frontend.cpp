@@ -148,6 +148,9 @@ private:
   std::map<const ValueDecl *, Slot> slots_;
   std::map<Slot, Slot> addresses_;
   Slot self_{};
+  std::map<const Decl *, int> field_ids_;
+  void InitializeRecord(Slot p_base, const CXXRecordDecl &p_type, const InitListExpr &p_init,
+                        int p_depth = 0);
   Slot Field(Slot p_base, const ValueDecl &p_field, SourceLocation p_at);
   void Address(Slot p_slot, SourceLocation p_at);
   void Swap(Slot p_first, Slot p_second, SourceLocation p_at);
@@ -222,10 +225,12 @@ int Lower::Id(const FunctionDecl &p_decl)
 Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slot p_b)
 {
   static constexpr std::string_view kNames[] = {
-      "unknown", "constant",   "null",   "allocate", "realloc",     "local", "copy",   "move",
-      "borrow",  "offset",     "use",    "release",  "destroy",     "drop",  "reset",  "detach",
-      "swap",    "escape",     "opaque", "call",     "branch",      "jump",  "return", "test",
-      "add",     "end-object", "gap",    "field",    "copy-fields", "bind",  "store",  "load"};
+      "unknown",     "constant", "null",   "allocate", "realloc",       "local",         "copy",
+      "move",        "borrow",   "offset", "use",      "release",       "destroy",       "drop",
+      "reset",       "detach",   "swap",   "escape",   "opaque",        "call",          "branch",
+      "jump",        "return",   "test",   "add",      "end-object",    "gap",           "field",
+      "copy-fields", "bind",     "store",  "load",     "field-address", "indirect-owner"};
+  static_assert(std::size(kNames) == std::to_underlying(Op::IndirectOwner) + 1);
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -337,7 +342,21 @@ Slot Lower::Field(Slot p_base, const ValueDecl &p_field, SourceLocation p_at)
     Gap(p_at, "unsupported field layout");
     return slot;
   }
-  Emit(Op::Field, p_at, slot, p_base).number_ = static_cast<int>(field->getFieldIndex());
+  // Indexes are local to the declaring class. Reserve a range for each record in declaration order.
+  if (!field_ids_.contains(field->getCanonicalDecl()))
+  {
+    for (const auto *member : field->getParent()->fields())
+    {
+      field_ids_.try_emplace(member->getCanonicalDecl(), static_cast<int>(field_ids_.size() + 1));
+    }
+  }
+  const auto id = field_ids_.find(field->getCanonicalDecl());
+  if (id == field_ids_.end())
+  {
+    Gap(p_at, "unresolved field");
+    return slot;
+  }
+  Emit(Op::Field, p_at, slot, p_base).number_ = id->second;
   if (global_.contains(p_base))
   {
     global_.insert(slot);
@@ -352,6 +371,46 @@ void Lower::Swap(Slot p_first, Slot p_second, SourceLocation p_at)
     if (global_.contains(slot))
     {
       Emit(Op::Escape, p_at, 0, slot);
+    }
+  }
+}
+void Lower::InitializeRecord(Slot p_base, const CXXRecordDecl &p_type, const InitListExpr &p_init,
+                             int p_depth)
+{
+  const auto at = p_init.getBeginLoc();
+  if (p_depth >= 32 || p_type.getNumBases() > 1 || p_type.isUnion())
+  {
+    Gap(at, "unsupported record initializer");
+    return;
+  }
+  unsigned i = 0;
+  for (const auto &base : p_type.bases())
+  {
+    const auto *sub =
+        i < p_init.getNumInits() ? dyn_cast_or_null<InitListExpr>(p_init.getInit(i++)) : nullptr;
+    const auto *record = base.getType()->getAsCXXRecordDecl();
+    if (!record || !sub || base.isVirtual())
+    {
+      Gap(at, "unsupported base initializer");
+      return;
+    }
+    InitializeRecord(p_base, *record, *sub, p_depth + 1);
+  }
+  for (const auto *field : p_type.fields())
+  {
+    if (i >= p_init.getNumInits())
+    {
+      break;
+    }
+    if (field->isUnnamedBitField())
+    {
+      continue;
+    }
+    const auto *child = p_init.getInit(i++);
+    if (child)
+    {
+      const auto dest = Field(p_base, *field, at);
+      Assign(dest, ExprSlot(child), child, Classify(field->getType()), at);
     }
   }
 }
@@ -410,26 +469,15 @@ void Lower::Declare(const VarDecl &p_decl)
     {
       Address(slot, at);
     }
-    if (!global && init && kind == Kind::Plain && type->isRecordType() &&
-        isa<InitListExpr>(Strip(init)) && type->getAsCXXRecordDecl() &&
-        !type->getAsCXXRecordDecl()->getNumBases())
+    const auto *record = type->getAsCXXRecordDecl();
+    if (kind == Kind::Plain && record && record->hasDefinition() &&
+        record->hasUserDeclaredDestructor())
     {
-      const auto *list = cast<InitListExpr>(Strip(init));
-      unsigned i = 0;
-      for (const auto *field : type->getAsCXXRecordDecl()->fields())
-      {
-        if (i >= list->getNumInits())
-        {
-          break;
-        }
-        const auto *child = list->getInit(i++);
-        const auto target = Field(addresses_[slot], *field, at);
-        const auto field_kind = Classify(field->getType());
-        if (child)
-        {
-          Assign(target, ExprSlot(child), child, field_kind, at);
-        }
-      }
+      Gap(at, "user destructor", false);
+    }
+    if (!global && kind == Kind::Plain && record && init && isa<InitListExpr>(Strip(init)))
+    {
+      InitializeRecord(addresses_[slot], *record, *cast<InitListExpr>(Strip(init)));
     }
     else if (!global && init && kind == Kind::Plain && type->isRecordType() &&
              isa<CXXConstructExpr>(Strip(init)) &&
@@ -670,8 +718,16 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     else
     {
       Emit(Op::Store, at, 0, left, right).kind_ = Classify(lhs->getType());
+      return right;
     }
     return left;
+  }
+  if (opcode == BO_Cmp)
+  {
+    ExprSlot(lhs);
+    ExprSlot(rhs);
+    Gap(at, "three-way comparison", false);
+    return Unknown(at);
   }
   if (p_expr.isComparisonOp() &&
       isa<IntegerLiteral, CXXNullPtrLiteralExpr, GNUNullExpr>(Strip(lhs)))
@@ -788,30 +844,22 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     const auto *init = alloc->getInitializer();
     const auto *record = alloc->getAllocatedType()->getAsCXXRecordDecl();
     const auto *list = dyn_cast_or_null<InitListExpr>(init);
-    if (init && (!list || !record || alloc->isArray()))
-    {
-      ExprSlot(init);
-    }
     const auto out = Fresh();
     auto &op = Emit(Op::Allocate, at, out);
     op.family_ = alloc->isArray() ? Family::Array : Family::Scalar;
     op.number_ = nullable;
+    const int done = nullable && init ? Jump(Op::Branch, at, out) : -1;
     if (list && record && !alloc->isArray())
     {
-      unsigned i = 0;
-      for (const auto *field : record->fields())
-      {
-        if (i >= list->getNumInits())
-        {
-          break;
-        }
-        const auto *child = list->getInit(i++);
-        if (child)
-        {
-          const auto dest = Field(out, *field, at);
-          Assign(dest, ExprSlot(child), child, Classify(field->getType()), at);
-        }
-      }
+      InitializeRecord(out, *record, *list);
+    }
+    else if (init)
+    {
+      ExprSlot(init);
+    }
+    if (done >= 0)
+    {
+      Patch(done);
     }
     return out;
   }
@@ -836,6 +884,13 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     const auto value = ExprSlot(unary->getSubExpr());
     if (opcode == UO_Deref)
     {
+      if (!p_bind && IsOwner(Classify(unary->getType())))
+      {
+        Emit(Op::Use, at, 0, value);
+        const auto slot = Fresh();
+        Emit(Op::IndirectOwner, at, slot, value);
+        return slot;
+      }
       if (!p_bind && unary->getType()->isPointerType())
       {
         Emit(Op::Use, at, 0, value);
@@ -897,11 +952,14 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     {
       Emit(Op::Use, at, 0, base);
     }
-    if (p_bind && Classify(field->getType()) == Kind::Plain)
+    const auto member = Field(base, *field->getMemberDecl(), at);
+    if (p_bind)
     {
-      return Use(base, at, true);
+      const auto address = Fresh();
+      Emit(Op::FieldAddress, at, address, base, member);
+      return address;
     }
-    return Field(base, *field->getMemberDecl(), at);
+    return member;
   }
   if (const auto *call = dyn_cast<CallExpr>(expr))
   {
@@ -1037,6 +1095,12 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
                      ? Family::C
                      : Deleter(p_ctor.getType());
     return out;
+  }
+  if (p_ctor.getConstructor()->isTrivial() && p_ctor.getConstructor()->isCopyOrMoveConstructor())
+  {
+    const auto copy = Local(at, Family::Stack, true);
+    Emit(Op::CopyFields, at, copy, source);
+    return copy;
   }
   if (isa<CXXTemporaryObjectExpr>(&p_ctor))
   {
@@ -1277,6 +1341,10 @@ void Lower::BuildFunction(const FunctionDecl &p_decl)
       else
       {
         Address(slot, param->getLocation());
+        if (kind == Kind::Plain && type->isRecordType())
+        {
+          Emit(Op::CopyFields, param->getLocation(), addresses_[slot], slot).number_ = 1;
+        }
       }
     }
     if (IsOwner(kind) && !type->isReferenceType())

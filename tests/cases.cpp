@@ -1,3 +1,4 @@
+#include <compare>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -1031,3 +1032,192 @@ int *UnknownLoad(int **ptr)
 {
   return *ptr;
 } // partial:indirect load
+struct BaseRaw
+{
+  int *a;
+};
+struct DerivedRaw : BaseRaw
+{
+  int *b;
+};
+void DistinctFields()
+{
+  DerivedRaw d;
+  d.a = new int{1};
+  d.b = new int{2};
+  delete d.a;
+  delete d.b;
+} // ok
+void DerivedHeap()
+{
+  auto d = new DerivedRaw{{new int{1}}, new int{2}};
+  delete d->a;
+  delete d->b;
+  delete d;
+} // ok
+struct BaseOwner
+{
+  std::unique_ptr<int> a;
+};
+struct DerivedOwner : BaseOwner
+{
+  std::unique_ptr<int> b;
+};
+int DistinctOwners()
+{
+  DerivedOwner d;
+  d.a = std::make_unique<int>(3);
+  auto r = d.a.get();
+  d.b = std::make_unique<int>();
+  return *r;
+} // ok
+void FreeFieldAddr()
+{
+  Box b{static_cast<int *>(std::malloc(8))};
+  std::free(&b.p);
+} // CC004
+int **ReturnFieldAddr()
+{
+  Box b{nullptr};
+  return &b.p;
+} // CC002
+std::unique_ptr<int> *ReturnOwnerFieldAddr()
+{
+  Holder h;
+  return &h.owner;
+} // CC002
+struct TwoInts
+{
+  int x;
+  int y;
+};
+void HeapInterior()
+{
+  TwoInts *s = new TwoInts{1, 2};
+  delete &s->y;
+} // CC004
+int ReadIndirectField()
+{
+  Box b{new int{1}};
+  auto pp = &b.p;
+  auto q = *pp;
+  delete b.p;
+  return *q;
+} // CC001
+void ReinitOut(int **);
+int ReadReinit()
+{
+  auto p = new int;
+  delete p;
+  ReinitOut(&p);
+  return *p;
+} // partial:opaque call
+void DeleteReinit()
+{
+  auto p = new int;
+  delete p;
+  ReinitOut(&p);
+  delete p;
+} // partial:opaque call
+struct OwningBox
+{
+  int *p = nullptr;
+  ~OwningBox()
+  {
+    delete p;
+  } // ok
+};
+void UserDtorBox()
+{
+  OwningBox b;
+  b.p = new int{5};
+} // partial:user destructor
+void FreeBox(Box b)
+{
+  delete b.p;
+} // ok
+void PassBox()
+{
+  Box b{new int{5}};
+  FreeBox(b);
+} // ok
+int ReadAfterBox()
+{
+  Box b{new int{5}};
+  FreeBox(b);
+  return *b.p;
+} // CC001
+void AssignResult()
+{
+  int *p = nullptr;
+  int **pp = &p;
+  int *q = (*pp = new int{5});
+  delete q;
+} // ok
+void AssignOwnerViaPtr()
+{
+  auto p = std::make_unique<int>();
+  auto pp = &p;
+  *pp = std::make_unique<int>(6);
+} // ok
+int OwnerViaPtr()
+{
+  auto p = std::make_unique<int>(5);
+  auto pp = &p;
+  auto r = (*pp).get();
+  p.reset();
+  return *r;
+} // CC001
+int AliasOwnerViaPtr()
+{
+  Holder h;
+  h.owner = std::make_unique<int>();
+  auto pp = &h.owner;
+  auto r = (*pp).get();
+  h.owner.reset();
+  return *r;
+} // CC001
+void NullableNew()
+{
+  auto b = new (std::nothrow) Box{nullptr};
+  if (!b)
+  {
+    return;
+  }
+  delete b;
+} // ok
+void NullableNested()
+{
+  auto b = new (std::nothrow) Box{new int{2}};
+  if (!b)
+  {
+    return;
+  }
+  delete b->p;
+  delete b;
+} // ok
+void ResetBadAfterNull()
+{
+  std::unique_ptr<int, decltype(&std::free)> p(static_cast<int *>(std::malloc(8)), &std::free);
+  p = nullptr;
+  p.reset(new int{5});
+} // CC005
+void ResetAfterNull()
+{
+  std::unique_ptr<int, decltype(&std::free)> p(static_cast<int *>(std::malloc(8)), &std::free);
+  p = nullptr;
+  p.reset(static_cast<int *>(std::malloc(16)));
+} // ok
+auto SpaceshipLeft(int x)
+{
+  return 0 <=> x;
+} // partial:three-way comparison
+auto SpaceshipRight(int x)
+{
+  return x <=> 0;
+} // partial:three-way comparison
+struct Incomplete;
+void ExternDeclaration()
+{
+  extern Incomplete thing;
+} // ok

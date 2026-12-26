@@ -66,7 +66,9 @@ enum class Op
   CopyFields,
   Bind,
   Store,
-  Load
+  Load,
+  FieldAddress,
+  IndirectOwner
 };
 struct Instruction
 {
