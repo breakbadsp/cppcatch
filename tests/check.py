@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+from corpora import fixture_labels
+
 binary, compiler = sys.argv[1:]
 fixtures = Path(__file__).with_name("cases.cpp").resolve()
 
@@ -21,14 +24,7 @@ def line(item):
 
 def check_suite():
     rows = fixtures.read_text().splitlines()
-    expected = {}
-    for end, row in enumerate(rows, 1):
-        if "// " in row:
-            start = end
-            while "(" not in rows[start - 1] or len(rows[start - 1]) - len(rows[start - 1].lstrip()) > len(row) - len(row.lstrip()):
-                start -= 1
-                assert start > 0
-            expected[start] = (end, row.split("// ")[-1])
+    expected = {start: (end, want) for start, end, want, _ in fixture_labels(fixtures)}
     args = ["--json", str(fixtures), "--", "-std=c++20"]
     result = run(*args, expected=1)
     assert result.stdout == run(*args, expected=1).stdout

@@ -1,0 +1,78 @@
+"""Offline acceptance tests for scoring, regression tracking and tool failures."""
+from copy import deepcopy
+from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
+from unittest.mock import patch
+import json
+import sys
+import unittest
+
+from corpora import Case, fixtures
+from run import compare, measure, summary
+
+
+class Benchmark(unittest.TestCase):
+    def setUp(self):
+        self.case = Case("sample", "test.cpp", Path(__file__), labels=(
+            (1, 4, "CC003", "bad"), (5, 8, "ok", "good"), (9, 12, "partial:opaque call", "gap")))
+        self.data = dict(parse_error=False, functions=[
+            dict(name=name, at=f"{__file__}:{line}:1", status="complete", reasons=[])
+            for line, _, _, name in self.case.labels], findings=[])
+        self.data["functions"][2].update(status="partial", reasons=["opaque call"])
+
+    def result(self, rules):
+        data = deepcopy(self.data)
+        data["findings"] = [dict(rule=r, at=f"{__file__}:{n}:2") for n, r in rules]
+        return CompletedProcess([], int(bool(rules)), json.dumps(data), "")
+
+    def run_tool(self, *results):
+        with patch("run.subprocess.run", side_effect=results):
+            return measure("test", self.case, len(results), 1)
+
+    def test_scoring(self):
+        old = self.run_tool(self.result([(2, "CC003")]))
+        self.assertEqual(summary([old])["precision"], 1)
+        self.data["functions"][1].update(status="skipped", reasons=["limit"])
+        bad = self.run_tool(self.result([(2, "CC001")]))
+        score = summary([bad])
+        self.assertEqual(score["counts"]["inconclusive_safe"], 1)
+        self.assertEqual(score["counts"]["tn"], 0)
+        self.assertEqual(score["recall"], 0)
+        self.assertEqual(score["precision"], 0)
+        self.assertEqual(score["counts"]["wrong_gap"], 0)
+        self.assertEqual(sum(c["regression"] for c in compare({"units": [bad]}, {"units": [old]})), 2)
+        bad["revision"] = "changed"
+        with self.assertRaises(ValueError):
+            compare({"units": [bad]}, {"units": [old]})
+
+    def test_target_scope(self):
+        self.case.target = "CC003"
+        row = self.run_tool(self.result([(2, "CC003"), (3, "CC001"), (6, "CC003"), (13, "CC005")]))
+        counts = summary([row])["counts"]
+        self.assertEqual([counts[k] for k in ("tp", "fp", "unlabelled", "incidental")], [1]*4)
+
+    def test_failures(self):
+        for result, reason in [(CompletedProcess([], -6, "", ""), "crash"),
+                               (CompletedProcess([], 2, "", ""), "frontend"),
+                               (CompletedProcess([], 0, "{}", ""), "malformed"),
+                               (TimeoutExpired([], 1), "timeout"),
+                               (self.result([(2, "CC003")]), "nondeterministic")]:
+            row = self.run_tool(self.result([]), result)
+            self.assertEqual(row["error"], reason)
+            self.assertEqual(summary([row])["counts"]["tn"], 0)
+        self.data["functions"].pop()
+        self.assertEqual(self.run_tool(self.result([]))["error"], "missing function")
+
+    def test_analyzer(self):
+        sample, = fixtures()
+        row = measure(binary, sample, 2, 30)
+        self.assertNotIn("error", row)
+        group = summary([row])
+        self.assertEqual(group["precision"], 1)
+        self.assertEqual(group["recall"], 1)
+        self.assertEqual(group["counts"]["wrong_gap"], 0)
+
+
+if __name__ == "__main__":
+    binary = sys.argv.pop()
+    unittest.main()

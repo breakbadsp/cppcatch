@@ -44,3 +44,15 @@ and report infeasible paths.
 
 For work on the engine alone, configure with `-DCPPCATCH_FRONTEND=OFF`.
 The ownership test runs without the Clang SDK or any compiler analysis tools.
+
+## Measuring analysis quality
+
+Run the offline benchmark twice per input and compare future builds on the same corpus.
+
+```sh
+python3 benchmarks/run.py --output build/baseline.json
+python3 benchmarks/run.py --baseline build/baseline.json --output build/current.json
+```
+
+See [benchmark inputs and scoring](benchmarks/README.md) for the optional Juliet,
+project, historical and compilation database suites.
