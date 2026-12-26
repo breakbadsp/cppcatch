@@ -98,6 +98,10 @@ ExprPtr Strip(ExprPtr p_expr)
     p_expr = p_expr->IgnoreParens();
     if (const auto *cast = dyn_cast<CastExpr>(p_expr))
     {
+      if (cast->getCastKind() == CK_PointerToIntegral)
+      {
+        break;
+      }
       p_expr = cast->getSubExpr();
     }
     else if (const auto *clean = dyn_cast<ExprWithCleanups>(p_expr))
@@ -159,7 +163,7 @@ private:
   void InitializeRecord(Slot p_base, const CXXRecordDecl &p_type, const InitListExpr &p_init,
                         int p_depth = 0);
   Slot Field(Slot p_base, const ValueDecl &p_field, SourceLocation p_at);
-  void Address(Slot p_slot, SourceLocation p_at);
+  void Address(Slot p_slot, SourceLocation p_at, bool p_temporary = false);
   void Swap(Slot p_first, Slot p_second, SourceLocation p_at);
   std::set<Slot> global_, references_;
   std::vector<Cleanup> locals_, temps_;
@@ -345,9 +349,9 @@ Slot Lower::Test(ExprPtr p_expr)
   Flush(p_expr->getEndLoc());
   return copy;
 }
-void Lower::Address(Slot p_slot, SourceLocation p_at)
+void Lower::Address(Slot p_slot, SourceLocation p_at, bool p_temporary)
 {
-  const auto address = Local(p_at, Family::Stack);
+  const auto address = Local(p_at, Family::Stack, p_temporary);
   addresses_[p_slot] = address;
   Emit(Op::Bind, p_at, 0, address, p_slot);
 }
@@ -508,11 +512,14 @@ void Lower::Capture(const LambdaExpr &p_expr, Slot p_slot, bool p_temporary)
         return;
       }
       args.push_back(source);
+      args.push_back(addresses_.contains(source) ? addresses_.at(source) : Unknown(at));
       continue;
     }
     const auto slot = Fresh();
     Assign(slot, source, expr, kind, at);
+    Address(slot, at, p_temporary);
     args.push_back(slot);
+    args.push_back(addresses_.at(slot));
     if (IsOwner(kind))
     {
       (p_temporary ? temps_ : locals_).push_back({slot, Op::Drop});
@@ -964,6 +971,13 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     return 0;
   }
   const auto at = expr->getExprLoc();
+  if (const auto *cast = dyn_cast<CastExpr>(expr);
+      cast && cast->getCastKind() == CK_PointerToIntegral)
+  {
+    ExprSlot(cast->getSubExpr());
+    Gap(at, "pointer converted to integer");
+    return Unknown(at);
+  }
   if (const auto *trait = dyn_cast<UnaryExprOrTypeTraitExpr>(expr);
       trait && trait->getKind() == UETT_SizeOf)
   {
@@ -1348,10 +1362,14 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   const auto receiver = object ? ExprSlot(object) : 0;
   const auto owner_type = object ? Classify(Strip(object)->getType()) : Kind::Plain;
   const auto *method = dyn_cast_or_null<CXXMethodDecl>(callee);
-  const bool visible = callee && !standard &&
-                       ((!method && !member) ||
-                        (method && member && !method->isVariadic() && !method->isVirtual() &&
-                         !method->isStatic() && method->hasBody() && owner_type == Kind::Plain));
+  const bool record_receiver =
+      owner_type == Kind::Plain ||
+      (owner_type == Kind::Raw &&
+       Classify(Strip(object)->getType()->getPointeeType()) == Kind::Plain);
+  const bool visible =
+      callee && !standard &&
+      ((!method && !member) || (method && member && !method->isVariadic() && !method->isVirtual() &&
+                                !method->isStatic() && method->hasBody() && record_receiver));
   std::vector<Slot> args;
   for (const auto *arg : p_call.arguments())
   {
@@ -1587,7 +1605,11 @@ void Lower::BuildFunction(const FunctionDecl &p_decl)
     {
       const auto slot = Fresh();
       slots_[capture] = slot;
+      // The captured value and the address of its storage have different lifetimes.
       fn_->parameters_.push_back({slot, Classify(capture->getType()), true});
+      const auto address = Fresh();
+      addresses_[slot] = address;
+      fn_->parameters_.push_back({address, Kind::Raw, false});
     }
   }
   else if (const auto *method = dyn_cast<CXXMethodDecl>(&p_decl); method && !method->isStatic())

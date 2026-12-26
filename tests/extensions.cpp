@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -182,4 +183,81 @@ int PassedReference()
   int *p = Fill(b);
   b.owner.reset();
   return *p;
+} // CC001
+int CaptureAddress()
+{
+  const int *p;
+  int n = 3;
+  {
+    auto f = [n]() { return &n; };
+    p = f();
+  }
+  return *p;
+} // CC001
+int ReferenceAddress()
+{
+  const int *p;
+  int n = 3;
+  {
+    auto f = [&n]() { return &n; };
+    p = f();
+  }
+  return *p;
+} // ok
+int CaptureTemporary()
+{
+  int n = 3;
+  auto p = [n]() { return &n; }();
+  return *p;
+} // CC001
+int MoveCapture()
+{
+  auto p = std::make_unique<int>(3);
+  auto r = p.get();
+  {
+    auto f = [q = std::move(p)]() { return *q; };
+    f();
+  }
+  return *r;
+} // CC001
+void SaveHandle(std::uintptr_t);
+void CastThroughLocal()
+{
+  int *p = new int{5};
+  auto handle = reinterpret_cast<std::uintptr_t>(p);
+  SaveHandle(handle);
+} // skipped:pointer converted to integer
+struct DelegatingWrapper
+{
+  int *ptr;
+  explicit DelegatingWrapper(int *p) : ptr(p)
+  {
+  } // ok
+  void Clear()
+  {
+    delete ptr;
+    ptr = nullptr;
+  } // ok
+  ~DelegatingWrapper()
+  {
+    Clear();
+  } // ok
+};
+int DelegatedCleanup()
+{
+  int *p = new int(3);
+  {
+    DelegatingWrapper w(p);
+  }
+  return *p;
+} // CC001
+int PointerReceiver()
+{
+  auto *box = new Box{};
+  box->owner = std::make_unique<int>(1);
+  auto *p = box->owner.get();
+  box->Clear();
+  int n = *p;
+  delete box;
+  return n;
 } // CC001
