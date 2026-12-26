@@ -1,11 +1,12 @@
 # Measuring CppCatch
 
-Use Python 3.11 or later. The default `fixtures` suite and the optional `extensions` suite are offline. The benchmark
-runs only the analyzer, never the programs it reads. Use trusted repositories
+Use Python 3.11 or later. The default `fixtures` suite and the optional `extensions` suite are offline. The static benchmark runner
+executes only the analyzer, never the programs it reads. Use trusted repositories
 and compilation databases. Reports include paths and source locations.
 
 ```sh
 curl -fL https://samate.nist.gov/SARD/downloads/test-suites/2017-10-01-juliet-test-suite-for-c-cplusplus-v1-3.zip -o build/juliet.zip
+python3 benchmarks/run.py --suite bounds races --gate --output build/concurrency.json
 python3 benchmarks/run.py --suite extensions --gate --output build/extensions.json
 python3 benchmarks/run.py --suite fixtures juliet --output build/baseline.json
 # After rebuilding the analyzer
@@ -15,6 +16,10 @@ python3 benchmarks/run.py --suite database --database build --output build/self.
 python3 benchmarks/run.py --suite compatibility --root ~/src --output build/compatibility.json
 ```
 
+* `bounds` covers byte bounds and switch dispatch. `races` scores CC010 against
+  the separate race coverage entries. A checked launch earns complete coverage
+  in this suite. Unsupported launches must give the expected reason. Database
+  reports list race counts separately from memory coverage.
 * `juliet` verifies the SHA-256 of [NIST Juliet C/C++ 1.3](https://samate.nist.gov/SARD/test-suites/112)
   before reading headers and the 165 baseline C++ translation units for CWE-401,
   415, 416, 590 and 762. Score each bad function and its good controls for
@@ -51,3 +56,14 @@ for per-function coverage losses and changed labels. `--gate` additionally
 requires at least two repetitions, 80% complete coverage per group and,
 where labelled, 95% precision and 90% recall. Each group records any
 `unmet_targets` even without this flag. These are provisional targets.
+
+## Runtime cross-checks
+
+Run `python3 benchmarks/sanitizers.py` on a host with clang++, ASan and TSan.
+This optional command builds and executes only the curated no-argument
+bounds and race fixtures in temporary directories. Each positive needs both
+the expected static rule and the corresponding sanitizer report. A silent
+TSan run on a positive gets up to five attempts in total, with retries printed.
+Every safe control must be silent on the first run. These checks exercise
+specific inputs and schedules. They cannot establish sanitizer parity or
+production false-positive rates.

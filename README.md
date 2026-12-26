@@ -2,9 +2,11 @@
 
 # CppCatch
 
-CppCatch is an experimental static lifetime analyzer for C++. It uses Clang for
+CppCatch is an experimental static memory and data race analyzer for C++. It uses Clang for
 parsing and type resolution. Its own control flow, memory model and path explorer
 track an allocation across raw aliases, unique moves and shared ownership.
+A separate pass checks overlapping accesses in recognized thread launches.
+Neither pass needs to run the analyzed program.
 
 ## Build and run
 
@@ -33,14 +35,33 @@ or invocation error. Always inspect coverage, including when the exit code is 0.
 
 ## Scope
 
-The [Phase 1 design](docs/phase-1-design.md) describes the eight rules and test
-pairs. Coverage is relative to the modeled subset. Partial functions can have
-findings, but unresolved ownership transfers suppress leak reports. Skipped functions have no
-usable verdict. Unsupported calls, complex expressions, range iteration,
-user-defined constructors and indirect ownership can limit analysis. CppCatch
-does not currently model general exception propagation, threads, cross-file
-calls, arbitrary allocators, or all template instantiations. It can miss bugs
-and report infeasible paths.
+The [Phase 1 design](docs/phase-1-design.md) describes CC001 through CC008.
+The memory pass also handles ordinary integral and enum `switch` dispatch,
+fallthrough and cleanup. Its per-function results appear in `functions`.
+Partial analysis can produce findings, but uncertain ownership suppresses leak
+reports. Skipped functions have no memory verdict.
+
+**CC009** reports a read or write outside a known allocation. It compares the
+byte offset and access width with the size of a modeled array or allocation,
+including selected `memcpy`, `memmove` and `memset` calls. Forming a one-past
+address is allowed. Unknown sizes, symbolic indices and general subobject
+bounds can go unchecked even in a completed function.
+
+**CC010** reports a possible race with both access locations and the worker
+launch sites. It looks for overlapping accesses to the same scalar or field
+with at least one write and no common known mutex. The supported subset
+includes straight-line `std::thread` and `std::jthread` workers, simple lambdas,
+visible function workers, local aliases, explicit joins, scoped jthread joins,
+`std::mutex` and common RAII guards. Atomic-only operations are excluded.
+
+Inspect `race_coverage` separately. A recognized launch gets `checked` or
+`unsupported` and a reason. An absent entry means no launch was recognized.
+Unknown synchronization, mixed atomics and ordinary accesses, detached workers
+and conditional worker bodies can prevent a verdict. Race analysis does not
+cover general happens-before relationships, thread pools or cross-file calls.
+
+Both passes are bounded. A clean run can miss bugs, and infeasible paths can
+still produce warnings. Keep runtime sanitizers in the test pipeline.
 
 For work on the engine alone, configure with `-DCPPCATCH_FRONTEND=OFF`.
 The ownership test runs without the Clang SDK or any compiler analysis tools.
