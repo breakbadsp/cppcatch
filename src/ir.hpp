@@ -61,7 +61,11 @@ enum class Op
   Test,
   Add,
   EndObject,
-  Gap
+  Gap,
+  Field,
+  CopyFields,
+  Bind,
+  Store
 };
 struct Instruction
 {

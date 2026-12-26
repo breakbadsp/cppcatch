@@ -24,12 +24,15 @@ struct Value
   bool shared_{};
   int predicate_{};
   bool inverted_{};
+  Family deleter_{};
 };
 struct Storage
 {
   Family family_{};
   bool freed_{}, ended_{}, external_{}, unknown_{}, transferred_{};
   std::vector<Note> history_;
+  std::map<int, int> fields_{};
+  int binding_{};
 };
 struct Frame
 {
@@ -82,6 +85,8 @@ private:
   std::deque<State> queue_;
   Report report_;
   int paths_{};
+  int cleanup_depth_{};
+  void EndFields(State &p_state, int p_id, const Location &p_at);
   void Gap(const std::string &p_reason)
   {
     report_.gaps_.insert(p_reason);
@@ -195,7 +200,24 @@ void Engine::Free(State &p_state, Value p_value, Family p_family, const Location
   }
   block.freed_ = true;
   block.ended_ = true;
+  EndFields(p_state, p_value.target_, p_at);
   Remember(block, p_at, p_value.owns_ ? "last owner released the object" : "storage released here");
+}
+void Engine::EndFields(State &p_state, int p_id, const Location &p_at)
+{
+  if (cleanup_depth_ >= 64)
+  {
+    Gap("field cleanup depth");
+    report_.skipped_ = true;
+    return;
+  }
+  ++cleanup_depth_;
+  auto &fields = p_state.memory_[p_id].fields_;
+  for (auto item = fields.rbegin(); item != fields.rend() && !p_state.stop_; ++item)
+  {
+    Drop(p_state, item->second, p_at);
+  }
+  --cleanup_depth_;
 }
 void Engine::Drop(State &p_state, int p_slot, const Location &p_at)
 {
@@ -216,6 +238,25 @@ void Engine::Drop(State &p_state, int p_slot, const Location &p_at)
 }
 void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instruction &p_op)
 {
+  const auto old = p_state.slots_[p_slot];
+  if (p_op.op_ == Op::Reset && !p_op.a_)
+  {
+    p_value = Value{.integer_ = 0};
+  }
+  if (p_op.op_ == Op::Reset && p_op.kind_ == Kind::Unique)
+  {
+    p_value.deleter_ = old.deleter_ != Family::None ? old.deleter_ : p_op.family_;
+    if (p_value.target_ && p_value.deleter_ == Family::None)
+    {
+      Gap("custom deleter");
+      report_.skipped_ = true;
+      return;
+    }
+  }
+  else if (!p_value.owns_ && p_op.family_ != Family::None)
+  {
+    p_value.deleter_ = p_op.family_;
+  }
   if (p_value.target_)
   {
     auto &block = p_state.memory_[p_value.target_];
@@ -238,7 +279,7 @@ void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instructi
         ReportBug(p_state, p_op.at_, 4, "owner would release an invalid address", p_value.target_);
         return;
       }
-      if (p_op.family_ != Family::None && p_op.family_ != block.family_ && !block.unknown_)
+      if (p_value.deleter_ != Family::None && p_value.deleter_ != block.family_ && !block.unknown_)
       {
         ReportBug(p_state, p_op.at_, 5, "smart pointer deleter does not match allocation",
                   p_value.target_);
@@ -250,7 +291,6 @@ void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instructi
     p_value.shared_ = p_op.kind_ == Kind::Shared;
     Remember(block, p_op.at_, p_op.op_ == Op::Move ? "ownership moved" : "ownership acquired");
   }
-  const auto old = p_state.slots_[p_slot];
   p_state.slots_[p_slot] = p_value;
   if (old.owns_)
   {
@@ -264,14 +304,26 @@ void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value 
   if (p_op.number_ || p_op.op_ == Op::Resize)
   {
     State failure = p_state;
+    if (p_op.op_ == Op::Resize)
+    {
+      const auto size = p_state.slots_[p_state.frames_.back().slots_[p_op.b_]].integer_;
+      if (!size || !*size)
+      {
+        Gap(size ? "zero size realloc" : "unknown realloc size");
+        report_.skipped_ = true;
+        return;
+      }
+      Free(p_state, p_old, Family::C, p_op.at_);
+      if (p_state.stop_)
+      {
+        return;
+      }
+    }
     failure.slots_[p_out] = Value{.integer_ = 0, .failed_ = true};
     failure.guards_.push_back({p_op.at_, "allocation returned null"});
     Queue(std::move(failure));
   }
-  if (p_op.op_ == Op::Resize)
-  {
-    Free(p_state, p_old, Family::C, p_op.at_);
-  }
+
   const auto id = static_cast<int>(p_state.memory_.size());
   p_state.memory_.push_back(Storage{
       p_op.family_, false, false, false, false, false, {{p_op.at_, "storage acquired here"}}});
@@ -308,8 +360,19 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
   const auto &fn = program_->at(frame.function_);
   const auto dest = frame.destination_;
   const auto base = frame.base_;
+  if (p_state.frames_.size() == 1)
+  {
+    for (const auto &param : fn.parameters_)
+    {
+      if (param.by_reference_ && (Owner(param.kind_) || param.kind_ == Kind::Raw))
+      {
+        Escape(p_state, p_state.slots_[frame.slots_[param.slot_]], false);
+      }
+    }
+  }
   p_state.frames_.pop_back();
-  p_state.slots_.resize(base);
+  // Field slots may belong to a caller object even when first accessed in a helper.
+  std::fill_n(p_state.slots_.begin() + base, fn.slots_, Value{});
   if (p_result.target_ &&
       (fn.result_ == Kind::Borrow || fn.result_ == Kind::Raw || fn.result_ == Kind::Reference))
   {
@@ -326,6 +389,12 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
   }
   if (!p_state.frames_.empty())
   {
+    if (fn.result_ == Kind::String)
+    {
+      p_result = Value{.target_ = static_cast<int>(p_state.memory_.size())};
+      p_state.memory_.push_back(Storage{
+          Family::Stack, false, false, false, false, false, {{p_op.at_, "owning string result"}}});
+    }
     p_state.slots_[dest] = p_result;
     return;
   }
@@ -338,8 +407,7 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     {
       continue;
     }
-    ReportBug(p_state, block.history_.front().at_, 6, "allocation lost on exit",
-              static_cast<int>(i));
+    ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i));
   }
 }
 void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
@@ -390,6 +458,59 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   }
   switch (p_op.op_)
   {
+  case Op::Bind:
+    if (a.target_)
+    {
+      p_state.memory_[a.target_].binding_ = right;
+    }
+    break;
+  case Op::Store:
+  {
+    const auto binding = p_state.memory_[a.target_].binding_;
+    if (binding && !a.offset_)
+    {
+      slots[binding] = Borrow(slots[right]);
+    }
+    else if (p_op.kind_ == Kind::Raw || p_op.kind_ == Kind::Borrow)
+    {
+      Escape(p_state, slots[right], false);
+      Gap("indirect store");
+    }
+    break;
+  }
+  case Op::Field:
+  {
+    if (!a.target_ || a.offset_ || p_state.memory_[a.target_].unknown_)
+    {
+      Gap("unknown field base");
+      report_.skipped_ = true;
+      break;
+    }
+    auto &fields = p_state.memory_[a.target_].fields_;
+    auto [it, created] = fields.try_emplace(p_op.number_, static_cast<int>(slots.size()));
+    if (created)
+    {
+      slots.push_back(Value{});
+    }
+    frame.slots_[p_op.out_] = it->second;
+    break;
+  }
+  case Op::CopyFields:
+  {
+    if (!a.target_ || !slots[out].target_)
+    {
+      Gap("unknown record copy");
+      report_.skipped_ = true;
+      break;
+    }
+    auto &fields = p_state.memory_[slots[out].target_].fields_;
+    for (const auto &[field, slot] : p_state.memory_[a.target_].fields_)
+    {
+      fields[field] = static_cast<int>(slots.size());
+      slots.push_back(slots[slot]);
+    }
+    break;
+  }
   case Op::Unknown:
     slots[out] = Value{.predicate_ = p_state.next_predicate_++};
     break;
@@ -414,7 +535,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       SetOwner(p_state, out, a, p_op);
       if (p_op.op_ == Op::Move && a.owns_)
       {
-        slots[source] = Value{.integer_ = 0};
+        slots[source] = Value{.integer_ = 0, .deleter_ = a.deleter_};
       }
     }
     else
@@ -452,6 +573,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       auto &block = p_state.memory_[a.target_];
       block.ended_ = true;
+      EndFields(p_state, a.target_, p_op.at_);
       Remember(block, p_op.at_, "object lifetime ended");
     }
     break;
@@ -460,7 +582,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   case Op::Detach:
     slots[out] = Borrow(a);
-    slots[source] = Value{.integer_ = 0};
+    slots[source] = Value{.integer_ = 0, .deleter_ = a.deleter_};
     if (a.target_)
     {
       Remember(p_state.memory_[a.target_], p_op.at_, "ownership released to raw pointer");

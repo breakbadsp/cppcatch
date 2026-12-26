@@ -74,6 +74,15 @@ Family Deleter(QualType p_type)
   if (const auto *spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(record))
   {
     const auto &args = spec->getTemplateArgs();
+    if (Classify(p_type) == Kind::Unique && args.size() > 1)
+    {
+      const auto *deleter = args[1].getAsType()->getAsCXXRecordDecl();
+      if (!deleter || !deleter->isInStdNamespace() || !deleter->getIdentifier() ||
+          deleter->getName() != "default_delete")
+      {
+        return Family::None;
+      }
+    }
     if (args.size() && args[0].getKind() == TemplateArgument::Type &&
         args[0].getAsType()->isArrayType())
     {
@@ -138,7 +147,10 @@ private:
   std::map<const FunctionDecl *, int> ids_;
   std::map<const ValueDecl *, Slot> slots_;
   std::map<Slot, Slot> addresses_;
-  std::map<std::pair<Slot, const ValueDecl *>, Slot> fields_;
+  Slot self_{};
+  Slot Field(Slot p_base, const ValueDecl &p_field, SourceLocation p_at);
+  void Address(Slot p_slot, SourceLocation p_at);
+  void Swap(Slot p_first, Slot p_second, SourceLocation p_at);
   std::set<Slot> global_, references_;
   std::vector<Cleanup> locals_, temps_;
   std::vector<Loop> loops_;
@@ -174,7 +186,8 @@ private:
   void Finish(size_t p_base, SourceLocation p_at);
   void Body(StmtPtr p_stmt);
   void Scoped(StmtPtr p_stmt);
-  void LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post);
+  void LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post,
+                StmtPtr p_decl = nullptr);
   void Declare(const VarDecl &p_decl);
   Slot ExprSlot(ExprPtr p_expr, bool p_bind = false);
   Slot LowerCall(const CallExpr &p_call, bool p_bind);
@@ -209,10 +222,10 @@ int Lower::Id(const FunctionDecl &p_decl)
 Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slot p_b)
 {
   static constexpr std::string_view kNames[] = {
-      "unknown", "constant", "null",   "allocate", "realloc",    "local",   "copy",
-      "move",    "borrow",   "offset", "use",      "release",    "destroy", "drop",
-      "reset",   "detach",   "swap",   "escape",   "opaque",     "call",    "branch",
-      "jump",    "return",   "test",   "add",      "end-object", "gap"};
+      "unknown", "constant",   "null",   "allocate", "realloc",     "local", "copy",   "move",
+      "borrow",  "offset",     "use",    "release",  "destroy",     "drop",  "reset",  "detach",
+      "swap",    "escape",     "opaque", "call",     "branch",      "jump",  "return", "test",
+      "add",     "end-object", "gap",    "field",    "copy-fields", "bind",  "store"};
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -309,6 +322,39 @@ Slot Lower::Test(ExprPtr p_expr)
   Flush(p_expr->getEndLoc());
   return copy;
 }
+void Lower::Address(Slot p_slot, SourceLocation p_at)
+{
+  const auto address = Local(p_at, Family::Stack);
+  addresses_[p_slot] = address;
+  Emit(Op::Bind, p_at, 0, address, p_slot);
+}
+Slot Lower::Field(Slot p_base, const ValueDecl &p_field, SourceLocation p_at)
+{
+  const auto slot = Fresh();
+  const auto *field = dyn_cast<FieldDecl>(&p_field);
+  if (!field || field->getParent()->isUnion())
+  {
+    Gap(p_at, "unsupported field layout");
+    return slot;
+  }
+  Emit(Op::Field, p_at, slot, p_base).number_ = static_cast<int>(field->getFieldIndex());
+  if (global_.contains(p_base))
+  {
+    global_.insert(slot);
+  }
+  return slot;
+}
+void Lower::Swap(Slot p_first, Slot p_second, SourceLocation p_at)
+{
+  Emit(Op::Swap, p_at, 0, p_first, p_second);
+  for (const auto slot : {p_first, p_second})
+  {
+    if (global_.contains(slot))
+    {
+      Emit(Op::Escape, p_at, 0, slot);
+    }
+  }
+}
 void Lower::Declare(const VarDecl &p_decl)
 {
   const auto at = p_decl.getLocation();
@@ -325,7 +371,7 @@ void Lower::Declare(const VarDecl &p_decl)
   if (type->isReferenceType() && init)
   {
     const auto start = temps_.size();
-    const auto source = ExprSlot(init, kind != Kind::Raw);
+    const auto source = ExprSlot(init, kind == Kind::Plain);
     if (IsOwner(kind) || kind == Kind::Raw || kind == Kind::String || kind == Kind::Borrow)
     {
       slots_[&p_decl] = source;
@@ -360,12 +406,13 @@ void Lower::Declare(const VarDecl &p_decl)
     {
       locals_.push_back({slot, Op::Drop});
     }
-    if ((kind == Kind::Plain || kind == Kind::Raw) && !global)
+    if (!global)
     {
-      addresses_[slot] = Local(at, Family::Stack);
+      Address(slot, at);
     }
-    if (init && kind == Kind::Plain && type->isRecordType() && isa<InitListExpr>(Strip(init)) &&
-        type->getAsCXXRecordDecl() && !type->getAsCXXRecordDecl()->getNumBases())
+    if (!global && init && kind == Kind::Plain && type->isRecordType() &&
+        isa<InitListExpr>(Strip(init)) && type->getAsCXXRecordDecl() &&
+        !type->getAsCXXRecordDecl()->getNumBases())
     {
       const auto *list = cast<InitListExpr>(Strip(init));
       unsigned i = 0;
@@ -376,18 +423,21 @@ void Lower::Declare(const VarDecl &p_decl)
           break;
         }
         const auto *child = list->getInit(i++);
-        const auto target = Fresh();
-        fields_[{addresses_[slot], field}] = target;
+        const auto target = Field(addresses_[slot], *field, at);
         const auto field_kind = Classify(field->getType());
-        if (IsOwner(field_kind))
-        {
-          locals_.push_back({target, Op::Drop});
-        }
         if (child)
         {
           Assign(target, ExprSlot(child), child, field_kind, at);
         }
       }
+    }
+    else if (!global && init && kind == Kind::Plain && type->isRecordType() &&
+             isa<CXXConstructExpr>(Strip(init)) &&
+             cast<CXXConstructExpr>(Strip(init))->getConstructor()->isCopyConstructor() &&
+             cast<CXXConstructExpr>(Strip(init))->getConstructor()->isTrivial())
+    {
+      const auto src = ExprSlot(cast<CXXConstructExpr>(Strip(init))->getArg(0));
+      Emit(Op::CopyFields, at, addresses_[slot], src);
     }
     else if (init)
     {
@@ -411,10 +461,12 @@ void Lower::Scoped(StmtPtr p_stmt)
   Body(p_stmt);
   Finish(start, p_stmt->getEndLoc());
 }
-void Lower::LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post)
+void Lower::LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post, StmtPtr p_decl)
 {
   const auto at = p_stmt->getBeginLoc();
   const int head = Pc();
+  const auto start = locals_.size();
+  Body(p_decl);
   int done = -1;
   if (p_test && !p_post)
   {
@@ -435,6 +487,7 @@ void Lower::LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post)
   {
     done = Jump(Op::Branch, at, Test(p_test));
   }
+  Clean(locals_, start, at);
   Emit(Op::Jump, at).number_ = head;
   if (done >= 0)
   {
@@ -444,6 +497,7 @@ void Lower::LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post)
   {
     Patch(pc);
   }
+  Finish(start, p_stmt->getEndLoc());
   loops_.pop_back();
 }
 void Lower::Body(StmtPtr p_stmt)
@@ -503,7 +557,8 @@ void Lower::Body(StmtPtr p_stmt)
   }
   else if (const auto *loop = dyn_cast<WhileStmt>(p_stmt))
   {
-    LoopBody(loop->getBody(), loop->getCond(), nullptr, false);
+    LoopBody(loop->getBody(), loop->getCond(), nullptr, false,
+             loop->getConditionVariableDeclStmt());
   }
   else if (const auto *loop = dyn_cast<DoStmt>(p_stmt))
   {
@@ -522,7 +577,8 @@ void Lower::Body(StmtPtr p_stmt)
   else if (const auto *loop = dyn_cast<ForStmt>(p_stmt))
   {
     Body(loop->getInit());
-    LoopBody(loop->getBody(), loop->getCond(), loop->getInc(), false);
+    LoopBody(loop->getBody(), loop->getCond(), loop->getInc(), false,
+             loop->getConditionVariableDeclStmt());
     Finish(start, p_stmt->getEndLoc());
   }
   else if (!loops_.empty() && (isa<ContinueStmt>(p_stmt) || isa<BreakStmt>(p_stmt)))
@@ -605,7 +661,22 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     {
       Assign(left, right, rhs, Classify(lhs->getType()), at);
     }
+    else
+    {
+      Emit(Op::Store, at, 0, left, right).kind_ = Classify(lhs->getType());
+    }
     return left;
+  }
+  if (p_expr.isComparisonOp() &&
+      isa<IntegerLiteral, CXXNullPtrLiteralExpr, GNUNullExpr>(Strip(lhs)))
+  {
+    const auto *value = dyn_cast<IntegerLiteral>(Strip(lhs));
+    const auto input = ExprSlot(rhs);
+    const auto out = Fresh();
+    auto &op = Emit(Op::Test, at, out, input);
+    op.number_ = value ? static_cast<int>(value->getValue().getLimitedValue(INT_MAX)) : 0;
+    op.text_ = BinaryOperator::getOpcodeStr(BinaryOperator::reverseComparisonOp(opcode)).str();
+    return out;
   }
   const auto left = ExprSlot(lhs);
   if (opcode == BO_Comma)
@@ -684,7 +755,8 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     {
       Emit(Op::Use, at, 0, slot);
     }
-    if ((p_bind || expr->getType()->isRecordType()) && addresses_.contains(slot))
+    if ((p_bind || (expr->getType()->isRecordType() && Classify(expr->getType()) == Kind::Plain)) &&
+        addresses_.contains(slot))
     {
       return addresses_[slot];
     }
@@ -707,14 +779,34 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       }
       nullable = true;
     }
-    if (alloc->hasInitializer())
+    const auto *init = alloc->getInitializer();
+    const auto *record = alloc->getAllocatedType()->getAsCXXRecordDecl();
+    const auto *list = dyn_cast_or_null<InitListExpr>(init);
+    if (init && (!list || !record || alloc->isArray()))
     {
-      ExprSlot(alloc->getInitializer());
+      ExprSlot(init);
     }
     const auto out = Fresh();
     auto &op = Emit(Op::Allocate, at, out);
     op.family_ = alloc->isArray() ? Family::Array : Family::Scalar;
     op.number_ = nullable;
+    if (list && record && !alloc->isArray())
+    {
+      unsigned i = 0;
+      for (const auto *field : record->fields())
+      {
+        if (i >= list->getNumInits())
+        {
+          break;
+        }
+        const auto *child = list->getInit(i++);
+        if (child)
+        {
+          const auto dest = Field(out, *field, at);
+          Assign(dest, ExprSlot(child), child, Classify(field->getType()), at);
+        }
+      }
+    }
     return out;
   }
   if (const auto *del = dyn_cast<CXXDeleteExpr>(expr))
@@ -748,9 +840,16 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     }
     if (unary->isIncrementDecrementOp())
     {
+      Slot result = value;
+      if (unary->isPostfix())
+      {
+        result = Fresh();
+        Emit(Op::Copy, at, result, value);
+      }
       const bool pointer = unary->getType()->isPointerType();
       Emit(pointer ? Op::Offset : Op::Add, at, value, value).number_ =
           unary->isIncrementOp() ? 1 : -1;
+      return result;
     }
     return value;
   }
@@ -761,6 +860,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
   if (const auto *index = dyn_cast<ArraySubscriptExpr>(expr))
   {
     auto base = ExprSlot(index->getBase());
+    ExprSlot(index->getIdx());
     if (p_bind)
     {
       if (const auto *num = dyn_cast<IntegerLiteral>(Strip(index->getIdx())))
@@ -784,21 +884,11 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     {
       Emit(Op::Use, at, 0, base);
     }
-    const auto key = std::make_pair(base, field->getMemberDecl());
-    if (!fields_.contains(key))
+    if (p_bind && Classify(field->getType()) == Kind::Plain)
     {
-      const auto slot = Fresh();
-      fields_[key] = slot;
-      if (IsOwner(Classify(field->getType())))
-      {
-        locals_.push_back({slot, Op::Drop});
-      }
-      else
-      {
-        Emit(Op::Borrow, at, slot, base);
-      }
+      return Use(base, at, true);
     }
-    return fields_[key];
+    return Field(base, *field->getMemberDecl(), at);
   }
   if (const auto *call = dyn_cast<CallExpr>(expr))
   {
@@ -845,7 +935,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
   }
   if (isa<CXXThisExpr>(expr))
   {
-    return 0;
+    return self_;
   }
   if (const auto *list = dyn_cast<InitListExpr>(expr))
   {
@@ -872,6 +962,19 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
   const auto at = p_ctor.getExprLoc();
   const auto *first = p_ctor.getNumArgs() ? p_ctor.getArg(0) : nullptr;
   const auto source = ExprSlot(first);
+  std::vector<Slot> args;
+  if (first)
+  {
+    args.push_back(source);
+  }
+  for (unsigned i = 1; i < p_ctor.getNumArgs(); ++i)
+  {
+    const auto *arg = p_ctor.getArg(i);
+    if (!isa<CXXDefaultArgExpr>(arg))
+    {
+      args.push_back(ExprSlot(arg));
+    }
+  }
   if (kind == Kind::String)
   {
     if (first)
@@ -894,13 +997,26 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
     }
     if (p_ctor.getNumArgs() > 1 && !isa<CXXDefaultArgExpr>(p_ctor.getArg(1)))
     {
-      const auto *deleter = dyn_cast<DeclRefExpr>(Strip(p_ctor.getArg(1)));
-      if (!deleter || !deleter->getDecl()->getIdentifier() ||
-          deleter->getDecl()->getName() != "free")
+      const auto *argument = Strip(p_ctor.getArg(1));
+      if (const auto *address = dyn_cast<UnaryOperator>(argument);
+          address && address->getOpcode() == UO_AddrOf)
+      {
+        argument = Strip(address->getSubExpr());
+      }
+      const auto *decl = dyn_cast<DeclRefExpr>(argument);
+      const auto *deleter = decl ? dyn_cast<FunctionDecl>(decl->getDecl()) : nullptr;
+      if (!deleter || !deleter->getIdentifier() || deleter->getName() != "free" ||
+          (!deleter->isExternC() && !deleter->isInStdNamespace()))
       {
         Gap(at, "custom deleter or aliasing constructor");
         return out;
       }
+    }
+    if (kind == Kind::Unique && Deleter(p_ctor.getType()) == Family::None && args.size() < 2 &&
+        !IsOwner(Classify(first->getType())))
+    {
+      Gap(at, "custom deleter");
+      return out;
     }
     auto &op = Emit(first->isXValue() || first->isPRValue() ? Op::Move : Op::Copy, at, out, source);
     op.kind_ = kind;
@@ -911,12 +1027,21 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
   }
   if (isa<CXXTemporaryObjectExpr>(&p_ctor))
   {
-    Gap(at, "user constructor", false);
+    if (!args.empty())
+    {
+      Emit(Op::Opaque, at, Fresh()).args_ = std::move(args);
+    }
+    else
+    {
+      Gap(at, "user constructor", false);
+    }
     return Local(at, Family::Stack, true);
   }
-  if (!p_ctor.getConstructor()->isTrivial())
+  if (!p_ctor.getConstructor()->isTrivial() && (first || p_ctor.getConstructor()->isUserProvided()))
   {
-    Gap(at, "user constructor", false);
+    const auto result = Fresh();
+    Emit(Op::Opaque, at, result).args_ = std::move(args);
+    return result;
   }
   return Unknown(at);
 }
@@ -934,7 +1059,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   std::vector<Slot> args;
   for (const auto *arg : p_call.arguments())
   {
-    if (!isa<CXXDefaultArgExpr>(arg))
+    if (!isa<CXXDefaultArgExpr>(arg) || (callee && !member && !standard))
     {
       args.push_back(ExprSlot(arg));
     }
@@ -960,7 +1085,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
           return out;
         }
       }
-      auto &op = Emit(name == "realloc" ? Op::Resize : Op::Allocate, at, out, first);
+      auto &op = Emit(name == "realloc" ? Op::Resize : Op::Allocate, at, out, first, second);
       op.family_ = Family::C;
       op.number_ = 1;
       return out;
@@ -980,12 +1105,23 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   }
   if (standard && name == "swap")
   {
-    Emit(Op::Swap, at, 0, first, second);
+    Swap(first, second, at);
     return 0;
   }
   if (const auto *op = dyn_cast<CXXOperatorCallExpr>(&p_call); op && !args.empty())
   {
     const auto lhs = Classify(Strip(op->getArg(0))->getType());
+    if (args.size() == 2 &&
+        (op->getOperator() == OO_EqualEqual || op->getOperator() == OO_ExclaimEqual) &&
+        ((IsOwner(lhs) && op->getArg(1)->getType()->isNullPtrType()) ||
+         (IsOwner(Classify(op->getArg(1)->getType())) &&
+          op->getArg(0)->getType()->isNullPtrType())))
+    {
+      const auto out = Fresh();
+      Emit(Op::Test, at, out, IsOwner(lhs) ? first : second).text_ =
+          op->getOperator() == OO_EqualEqual ? "==" : "!=";
+      return out;
+    }
     if (IsOwner(lhs) || lhs == Kind::Borrow || lhs == Kind::String)
     {
       if (op->getOperator() == OO_Equal && args.size() == 2)
@@ -1038,7 +1174,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       }
       if (name == "swap")
       {
-        Emit(Op::Swap, at, 0, receiver, first);
+        Swap(receiver, first, at);
         return 0;
       }
       if (name == "operator bool")
@@ -1069,6 +1205,10 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   }
   const auto out = Temp(kind);
   const bool visible = callee && !member && !standard;
+  if (kind == Kind::String && callee && !callee->getReturnType()->isReferenceType())
+  {
+    temps_.push_back({out, Op::Destroy});
+  }
   if (p_call.getNumArgs() > 1 &&
       std::ranges::count_if(p_call.arguments(), [&](const Expr *p_arg)
                             { return p_arg->HasSideEffects(*context_); }) > 1)
@@ -1096,13 +1236,18 @@ void Lower::BuildFunction(const FunctionDecl &p_decl)
   addresses_.clear();
   global_.clear();
   references_.clear();
-  fields_.clear();
+  self_ = 0;
   temps_.clear();
   locals_.clear();
   failed_ = false;
   const auto result = p_decl.getReturnType();
   fn_->result_ = result->isReferenceType() ? Kind::Reference : Classify(result);
   result_ = Fresh();
+  if (const auto *method = dyn_cast<CXXMethodDecl>(&p_decl); method && !method->isStatic())
+  {
+    self_ = Local(p_decl.getLocation(), Family::Static);
+    global_.insert(self_);
+  }
   for (const auto *param : p_decl.parameters())
   {
     const auto type = param->getType();
@@ -1110,6 +1255,17 @@ void Lower::BuildFunction(const FunctionDecl &p_decl)
     const auto slot = Fresh();
     slots_[param] = slot;
     fn_->parameters_.push_back({slot, kind, type->isReferenceType()});
+    if (!type->isReferenceType())
+    {
+      if (kind == Kind::String)
+      {
+        slots_[param] = Local(param->getLocation(), Family::Stack);
+      }
+      else
+      {
+        Address(slot, param->getLocation());
+      }
+    }
     if (IsOwner(kind) && !type->isReferenceType())
     {
       locals_.push_back({slot, Op::Drop});

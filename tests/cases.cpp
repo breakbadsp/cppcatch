@@ -367,7 +367,7 @@ int Escape()
   Opaque(p);
   p.reset();
   return *r;
-} // partial
+} // partial:opaque call
 int Handler()
 {
   int *r = nullptr;
@@ -387,7 +387,7 @@ void Limit()
   while (true)
   {
   }
-} // skipped
+} // skipped:loop or control-flow limit
 void ShortLoop()
 {
   for (int i = 0; i < 4; ++i)
@@ -554,4 +554,462 @@ void PlainCopy()
   int x = *p;
   delete p;
   (void)x;
+} // ok
+void Output(int *&result)
+{
+  result = new int{9};
+} // ok
+void OutputConsumer()
+{
+  int *p = nullptr;
+  Output(p);
+  delete p;
+} // ok
+void OutputLeak()
+{
+  int *p = nullptr;
+  Output(p);
+} // CC006
+void AdoptC()
+{
+  std::unique_ptr<int, decltype(&std::free)> p(static_cast<int *>(std::malloc(8)), &std::free);
+} // ok
+int ReadAfterC()
+{
+  auto p = static_cast<int *>(std::malloc(8));
+  if (!p)
+  {
+    return 0;
+  }
+  std::unique_ptr<int, decltype(&std::free)> q(p, &std::free);
+  q.reset();
+  return *p;
+} // CC001
+int InnerField()
+{
+  Holder h;
+  int *r = nullptr;
+  {
+    h.owner = std::make_unique<int>(7);
+    r = h.owner.get();
+  }
+  return *r;
+} // ok
+struct Session
+{
+  std::unique_ptr<int> up;
+  int *raw = nullptr;
+  int *Init()
+  {
+    up = std::make_unique<int>();
+    return up.get();
+  } // ok
+  void Save()
+  {
+    raw = new int{1};
+  } // ok
+};
+int HeapMember()
+{
+  auto *h = new Holder{};
+  h->owner = std::make_unique<int>();
+  int *r = h->owner.get();
+  delete h;
+  return *r;
+} // CC001
+struct Box
+{
+  int *p;
+};
+void EmptyBox()
+{
+  Box *b = new Box{};
+  delete b->p;
+  delete b;
+} // ok
+void BoxAlias()
+{
+  Box *p = new Box{};
+  Box *q = p;
+  p->p = new int{1};
+  delete q->p;
+  delete p;
+} // ok
+void CopyBox()
+{
+  Box a{new int{1}};
+  Box b = a;
+  delete b.p;
+} // ok
+std::string MakeStr()
+{
+  std::string s = "hello";
+  return s;
+} // ok
+char StringResult()
+{
+  std::string s = MakeStr();
+  return s[0];
+} // ok
+char StringTemporary()
+{
+  return MakeStr()[0];
+} // ok
+char BorrowResult()
+{
+  std::string_view v = MakeStr();
+  return v[0];
+} // CC001
+struct FreeDeleter
+{
+  void operator()(void *p) const
+  {
+    std::free(p);
+  } // ok
+};
+void Custom()
+{
+  std::unique_ptr<int, FreeDeleter> p(static_cast<int *>(std::malloc(8)));
+} // skipped:custom deleter
+void ReuseC()
+{
+  std::unique_ptr<int, decltype(&std::free)> p(static_cast<int *>(std::malloc(8)), &std::free);
+  p.reset(static_cast<int *>(std::malloc(16)));
+} // ok
+void MaybeFree(int *p, bool destroy = false)
+{
+  if (destroy)
+  {
+    delete p;
+  }
+} // ok
+void AlwaysFree(int *p, bool destroy = true)
+{
+  if (destroy)
+  {
+    delete p;
+  }
+} // ok
+int DefaultFalse()
+{
+  int *p = new int{4};
+  MaybeFree(p);
+  int x = *p;
+  delete p;
+  return x;
+} // ok
+void DefaultTrue()
+{
+  int *p = new int;
+  AlwaysFree(p);
+} // ok
+void Postfix()
+{
+  int *p = new int[4];
+  int *q = p++;
+  delete[] q;
+} // ok
+int PostfixTest()
+{
+  int *p = new int{1};
+  int i = 0;
+  if (i++ == 0)
+  {
+    delete p;
+  }
+  return *p;
+} // CC001
+int NullLeft()
+{
+  auto p = static_cast<int *>(std::malloc(8));
+  if (nullptr == p)
+  {
+    return 0;
+  }
+  *p = 42;
+  int n = *p;
+  std::free(p);
+  return n;
+} // ok
+int SmartNull()
+{
+  std::unique_ptr<int> p(new (std::nothrow) int{5});
+  if (p == nullptr)
+  {
+    return 0;
+  }
+  return *p;
+} // ok
+int SmartNonNull()
+{
+  std::unique_ptr<int> p(new (std::nothrow) int{5});
+  if (nullptr != p)
+  {
+    return *p;
+  }
+  return 0;
+} // ok
+struct Saver
+{
+  std::shared_ptr<int> kept;
+  explicit Saver(std::shared_ptr<int> s) : kept(std::move(s))
+  {
+  } // ok
+};
+int SaveOwner()
+{
+  auto p = std::make_shared<int>();
+  auto r = p.get();
+  Saver save(p);
+  p.reset();
+  return *r;
+} // partial:opaque call
+int WeakOwner()
+{
+  auto p = std::make_shared<int>();
+  auto r = p.get();
+  std::weak_ptr<int> w = p;
+  auto s = w.lock();
+  p.reset();
+  return *r;
+} // partial:opaque call
+int LaterArg()
+{
+  int *p = new int{65};
+  delete p;
+  std::string s(1, static_cast<char>(*p));
+  return s[0];
+} // CC001
+void Indirect(int **out)
+{
+  *out = new int{5};
+} // partial:indirect store
+int *saved;
+void SwapGlobal()
+{
+  int *p = new int{5};
+  std::swap(saved, p);
+} // ok
+int MutateFlag(bool c)
+{
+  auto p = std::make_unique<int>();
+  int *r = p.get();
+  bool *cp = &c;
+  if (c)
+  {
+    p.reset();
+  }
+  *cp = false;
+  if (!c)
+  {
+    return *r;
+  }
+  return 0;
+} // CC001
+int IndexUse(int *a)
+{
+  auto p = new int{0};
+  delete p;
+  return a[*p];
+} // CC001
+int WhileOwner()
+{
+  int *r = nullptr;
+  while (auto p = std::make_unique<int>(7))
+  {
+    r = p.get();
+    break;
+  }
+  return *r;
+} // CC001
+int ForOwner()
+{
+  int *r = nullptr;
+  for (; auto p = std::make_unique<int>(7);)
+  {
+    r = p.get();
+    break;
+  }
+  return *r;
+} // CC001
+int *ParamAddress(int x)
+{
+  return &x;
+} // CC002
+void ParamFree(int x)
+{
+  std::free(&x);
+} // CC004
+std::string_view ParamView(std::string s)
+{
+  return s;
+} // CC002
+std::unique_ptr<int> *OwnerAddress()
+{
+  std::unique_ptr<int> p;
+  return &p;
+} // CC002
+void OwnerFree()
+{
+  std::unique_ptr<int> p;
+  std::free(&p);
+} // CC004
+int InvalidResize()
+{
+  int *p = new int;
+  auto *q = static_cast<int *>(std::realloc(p, 16));
+  if (!q)
+  {
+    return *p;
+  }
+  return *q;
+} // CC005
+int StaleResize()
+{
+  auto p = static_cast<int *>(std::malloc(8));
+  if (!p)
+  {
+    return 0;
+  }
+  std::free(p);
+  auto q = std::realloc(p, 16);
+  if (!q)
+  {
+    return *p;
+  }
+  std::free(q);
+  return 0;
+} // CC003
+void ZeroResize()
+{
+  auto p = std::malloc(8);
+  size_t zero = 0;
+  auto q = std::realloc(p, zero);
+  std::free(q);
+} // skipped:zero size realloc
+void BorrowDelete()
+{
+  auto p = std::make_unique<int>();
+  delete p.get();
+} // CC008
+void ClearAlias()
+{
+  auto p = new int;
+  auto q = p;
+  delete p;
+  q = nullptr;
+} // ok
+int BeforeDestroy()
+{
+  Object obj{};
+  int n = obj.value;
+  obj.~Object();
+  return n;
+} // ok
+int OuterOwner()
+{
+  auto p = std::make_unique<int>();
+  auto r = p.get();
+  try
+  {
+    throw 1;
+  }
+  catch (...)
+  {
+    return *r;
+  }
+} // ok
+void UnknownFree(int *);
+int UnclearAccess()
+{
+  int *p = new int{5};
+  UnknownFree(p);
+  return *p;
+} // partial:opaque call
+int *UnclearReturn()
+{
+  auto p = std::make_shared<int>();
+  Opaque(p);
+  return p.get();
+} // partial:opaque call
+void UnclearDouble()
+{
+  int *p = new int;
+  UnknownFree(p);
+  delete p;
+} // partial:opaque call
+void UnclearInterior(int n)
+{
+  auto p = new int[8];
+  delete[] (p + n);
+} // partial:symbolic offset
+void UnclearFamily()
+{
+  auto p = new int;
+  UnknownFree(p);
+  std::free(p);
+} // partial:opaque call
+void UnclearLeak()
+{
+  UnknownFree(new int);
+} // partial:opaque call
+void UnclearFailure(size_t n)
+{
+  auto p = std::realloc(nullptr, n);
+  std::free(p);
+} // skipped:unknown realloc size
+void UnclearOwner()
+{
+  auto p = std::make_shared<int>();
+  std::shared_ptr<int> q(p, p.get());
+} // skipped:custom deleter or aliasing constructor
+void AfterReset()
+{
+  auto p = std::make_unique<int>();
+  int *q = new int;
+  p.reset();
+  if (!p)
+  {
+    delete q;
+  }
+} // ok
+void UnknownCtor()
+{
+  auto p = std::make_shared<int>(3);
+  auto r = p.get();
+  const auto &holder = Saver(p);
+  p.reset();
+  *r = 2;
+} // partial:opaque call
+int ReadBoxHeap()
+{
+  Box *b = new Box{new int{5}};
+  Box *alias = b;
+  auto p = alias->p;
+  delete b;
+  int n = *p;
+  delete p;
+  return n;
+} // ok
+int MakerField()
+{
+  auto h = std::make_unique<Holder>();
+  h->owner = std::make_unique<int>();
+  auto r = h->owner.get();
+  h.reset();
+  return *r;
+} // CC001
+int RetainedField()
+{
+  Holder h;
+  h.owner = std::make_unique<int>();
+  auto q = std::move(h.owner);
+  return *q;
+} // ok
+void KnownStore()
+{
+  int *p = nullptr;
+  auto pp = &p;
+  *pp = new int;
+  delete p;
 } // ok

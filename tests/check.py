@@ -25,7 +25,7 @@ def check_suite():
     for end, row in enumerate(rows, 1):
         if "// " in row:
             start = end
-            while "(" not in rows[start - 1] or rows[start - 1].startswith(" "):
+            while "(" not in rows[start - 1] or len(rows[start - 1]) - len(rows[start - 1].lstrip()) > len(row) - len(row.lstrip()):
                 start -= 1
                 assert start > 0
             expected[start] = (end, row.split("// ")[-1])
@@ -46,8 +46,9 @@ def check_suite():
         found = [rule for i, rule in actual.items() if number <= i <= end]
         item = coverage[number]
         status = item["status"]
-        if want in {"partial", "skipped"}:
-            assert item["reasons"] and status == want and not found, item
+        outcome, _, reason = want.partition(":")
+        if outcome in {"partial", "skipped"}:
+            assert reason and item["reasons"] == [reason] and status == outcome and not found, item
         else:
             assert status == "complete" and (found or ["ok"]) == [want], (number, rows[number-1], item, found)
 
