@@ -60,6 +60,10 @@ Kind Classify(QualType p_type)
     {
       return Kind::Shared;
     }
+    if (name == "weak_ptr")
+    {
+      return Kind::Weak;
+    }
     if (name == "basic_string_view" || name == "span")
     {
       return Kind::Borrow;
@@ -377,8 +381,8 @@ Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slo
       "store",     "load",       "field-address", "indirect-owner", "terminate",   "stack-allocate",
       "multiply",  "convert",    "compound",      "clobber",        "complement",  "length",
       "construct", "text",       "fill",          "copy-text",      "format",      "read",
-      "alias",     "view",       "same-length",   "match"};
-  static_assert(std::size(kNames) == std::to_underlying(Op::Match) + 1);
+      "alias",     "view",       "same-length",   "match",          "expired",     "lock-weak"};
+  static_assert(std::size(kNames) == std::to_underlying(Op::LockWeak) + 1);
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -510,7 +514,10 @@ void Lower::Assign(Slot p_to, Slot p_from, ExprPtr p_expr, Kind p_kind, SourceLo
 {
   const bool move = IsOwner(p_kind) && p_expr &&
                     (p_expr->isXValue() || p_expr->isPRValue() || p_kind == Kind::Unique);
-  Emit(move ? Op::Move : Op::Copy, p_at, p_to, p_from).kind_ = p_kind;
+  const bool move_weak = p_kind == Kind::Weak && p_expr && p_expr->isXValue() &&
+                         !p_expr->getType().isConstQualified() &&
+                         Classify(p_expr->getType()) == Kind::Weak;
+  Emit(move || move_weak ? Op::Move : Op::Copy, p_at, p_to, p_from).kind_ = p_kind;
   if (global_.contains(p_to))
   {
     Emit(Op::Escape, p_at, 0, p_to);
@@ -970,7 +977,8 @@ void Lower::Declare(const VarDecl &p_decl)
     const auto source = kind == Kind::Raw && !type.getNonReferenceType().isConstQualified()
                             ? PointerSlot(init)
                             : ExprSlot(init, kind == Kind::Plain);
-    if (IsOwner(kind) || kind == Kind::Raw || kind == Kind::String || kind == Kind::Borrow)
+    if (IsOwner(kind) || kind == Kind::Weak || kind == Kind::Raw || kind == Kind::String ||
+        kind == Kind::Borrow)
     {
       slots_[&p_decl] = source;
     }
@@ -2423,9 +2431,27 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
     op.kind_ = from;
     return out;
   }
+  if (kind == Kind::Weak)
+  {
+    const auto out = Fresh();
+    if (first)
+    {
+      Assign(out, source, first, kind, at);
+    }
+    else
+    {
+      Emit(Op::Null, at, out);
+    }
+    return out;
+  }
   if (IsOwner(kind))
   {
     const auto out = Temp(kind);
+    if (first && Classify(first->getType()) == Kind::Weak)
+    {
+      Gap(at, "throwing weak promotion");
+      return out;
+    }
     if (!first)
     {
       Emit(Op::Null, at, out);
@@ -2537,9 +2563,9 @@ void Lower::Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoTy
     return;
   }
   p_args.slots_.push_back(ExprSlot(p_arg));
-  if (writable && Classify(type) == Kind::Borrow)
+  if (writable && (Classify(type) == Kind::Borrow || Classify(type) == Kind::Weak))
   {
-    // The callee can make the view look at something else.
+    // The callee can redirect the view or observer.
     p_args.mutable_pointers_.push_back(p_args.slots_.back());
   }
   if (writable && type.getNonReferenceType()->isArithmeticType())
@@ -2845,7 +2871,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
         return out;
       }
     }
-    if (IsOwner(lhs) || lhs == Kind::Borrow || lhs == Kind::String)
+    if (IsOwner(lhs) || lhs == Kind::Weak || lhs == Kind::Borrow || lhs == Kind::String)
     {
       if (op->getOperator() == OO_Equal && args.size() == 2)
       {
@@ -2876,6 +2902,27 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
           Bytes(object->getType()->isPointerType() ? object->getType()->getPointeeType()
                                                    : object->getType());
       return 0;
+    }
+    if (owner_type == Kind::Weak)
+    {
+      if (name == "reset")
+      {
+        Emit(Op::Null, at, receiver);
+        return 0;
+      }
+      if (name == "swap")
+      {
+        Swap(receiver, first, at);
+        return 0;
+      }
+      if (name == "expired" || name == "lock")
+      {
+        const auto out = Temp(kind);
+        Emit(name == "lock" ? Op::LockWeak : Op::Expired, at, out, receiver).kind_ = kind;
+        return out;
+      }
+      Gap(at, "unknown weak observer operation");
+      return Unknown(at);
     }
     if (IsOwner(owner_type))
     {

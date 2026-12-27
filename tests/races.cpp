@@ -1,4 +1,5 @@
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -1298,3 +1299,101 @@ void ReferenceToHelperParameter()
   worker.join();
   BumpValue(2);
 } // ok
+struct Progress
+{
+  int done{};
+  int pending{};
+};
+void SharedCopyRace()
+{
+  auto state = std::make_shared<Progress>();
+  auto alias = state;
+  std::jthread worker([&] { ++alias->done; });
+  ++state->done;
+} // CC010
+void SeparateFields()
+{
+  auto state = std::make_shared<Progress>();
+  auto alias = state;
+  std::jthread worker([&] { ++alias->done; });
+  ++state->pending;
+} // ok
+void SharedCaptureRace()
+{
+  auto state = std::make_shared<int>(1);
+  std::jthread worker([state] { ++*state; });
+  ++*state;
+} // CC010
+void SharedCaptureJoined()
+{
+  auto state = std::make_shared<int>(1);
+  std::jthread worker([copy = state] { ++*copy; });
+  worker.join();
+  ++*state;
+} // ok
+void SharedGuard()
+{
+  auto state = std::make_shared<int>(1);
+  std::mutex mutex;
+  std::jthread worker(
+      [state, &mutex]
+      {
+        std::lock_guard lock(mutex);
+        ++*state;
+      });
+  std::lock_guard lock(mutex);
+  ++*state;
+} // ok
+void DifferentAllocations()
+{
+  auto first = std::make_shared<int>(1);
+  auto second = std::make_shared<int>(1);
+  std::jthread worker([&] { ++*first; });
+  ++*second;
+} // ok
+void UniqueBorrowRace()
+{
+  auto state = std::make_unique<Progress>();
+  auto *raw = state.get();
+  std::jthread worker([raw] { ++raw->done; });
+  ++state->done;
+} // CC010
+void UniqueBorrowJoined()
+{
+  auto state = std::make_unique<Progress>();
+  auto *raw = state.get();
+  std::jthread worker([raw] { ++raw->done; });
+  worker.join();
+  ++state->done;
+} // ok
+void CopiedHandleNotCopiedValue()
+{
+  auto state = std::make_shared<int>(1);
+  auto &value = *state;
+  std::jthread worker([copy = state] { ++*copy; });
+  ++value;
+} // CC010
+void ResetDuringWorker()
+{
+  auto state = std::make_shared<int>(1);
+  std::jthread worker([&] { ++*state; });
+  state.reset();
+} // partial:unknown synchronization
+void ReplaceDuringWorker()
+{
+  auto state = std::make_unique<int>();
+  std::jthread worker([&] { ++*state; });
+  state = std::make_unique<int>();
+} // partial:unsupported thread effect
+void UnknownAllocation(std::shared_ptr<int> p_state)
+{
+  std::jthread worker([&] { ++*p_state; });
+  ++*p_state;
+} // partial:unresolved memory access
+void AliasConstructor()
+{
+  auto state = std::make_shared<Progress>();
+  std::shared_ptr<int> alias(state, &state->done);
+  std::jthread worker([&] { ++*alias; });
+  ++state->done;
+} // partial:unresolved smart pointer

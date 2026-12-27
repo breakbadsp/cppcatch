@@ -59,6 +59,11 @@ Common C library functions have effect tables in `src/library.cpp`. Any other
 function without a visible body is an `opaque call`. It may keep, change or
 release what it receives, so CppCatch reports no leak that depends on it.
 
+A local `std::weak_ptr` observes the shared ownership group without extending its
+lifetime. A successful `lock()` keeps the object alive until that strong owner
+is released. If the last owner is already gone, `lock()` returns empty and
+`expired()` is true. An unknown group or throwing promotion can prevent a verdict.
+
 For a raw pointer returned after a proven release, CppCatch reports CC002
 at the return and follows the allocation into a visible caller. A later
 access can yield CC001 and a second release can yield CC003. This assumes
@@ -92,14 +97,19 @@ visible function workers, local aliases, explicit joins, scoped jthread joins,
 Visible straight-line helpers and non-virtual member functions are followed with
 the caller's thread and held locks, and a finding inside one is reported at the
 outermost call. Fields and constant-index array elements are separate locations.
+For local `make_shared` and `make_unique` results created before the first
+launch in the outer scope, CC010 follows dereferences, fields, `get()` aliases
+and shared copies, including by-value captures. This covers arithmetic values
+and simple aggregates with arithmetic fields. Changing a handle during the
+trace, custom construction and aliasing constructors can prevent a verdict.
 
 Inspect `race_coverage` separately. A recognized launch gets `checked` or
 `unsupported` and a reason. An absent entry means no launch was recognized.
 Unresolved aliases between reference parameters, unmodeled destructors,
 dynamic local static initialization, unknown synchronization, mixed atomics
 and ordinary accesses, detached workers, branches and loops, recursive or
-virtual helpers, variable array indices, nested structs, containers and smart
-pointers can prevent a verdict. Race analysis does not
+virtual helpers, variable array indices, nested structs and containers can
+prevent a verdict. Race analysis does not
 cover general happens-before relationships, thread pools or cross-file calls.
 
 Both passes are bounded. A clean run can miss bugs, and infeasible paths can

@@ -2435,3 +2435,99 @@ int RepeatedComparisonSafe(int p_x)
   int data[3] = {};
   return data[p_x];
 } // ok
+int WeakAfterReset()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  const std::weak_ptr<int> observer = owner;
+  owner.reset();
+  return observer.expired() ? *raw : 0;
+} // CC001
+int WeakAfterResetGuarded()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  const std::weak_ptr<int> observer = owner;
+  owner.reset();
+  auto hold = observer.lock();
+  return hold ? *raw : 0;
+} // ok
+int LastLockReleased()
+{
+  auto owner = std::make_shared<int>(1);
+  const auto *raw = owner.get();
+  std::weak_ptr<int> observer(owner);
+  auto hold = observer.lock();
+  owner.reset();
+  hold.reset();
+  return *raw;
+} // CC001
+int CopiedObserver()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner;
+  auto copy = observer;
+  observer.reset();
+  auto hold = copy.lock();
+  owner.reset();
+  return *raw;
+} // ok
+int MovedObserver()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner;
+  auto moved = std::move(observer);
+  auto hold = observer.lock();
+  owner.reset();
+  return moved.expired() ? *raw : 0;
+} // CC001
+int ReassignedObserver()
+{
+  auto first = std::make_shared<int>(1);
+  auto second = std::make_shared<int>(2);
+  auto *raw = first.get();
+  std::weak_ptr<int> observer = first;
+  observer = second;
+  auto hold = observer.lock();
+  first.reset();
+  return *raw;
+} // CC001
+int TemporaryLock()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner;
+  (void)observer.lock();
+  owner.reset();
+  return *raw;
+} // CC001
+int UnknownObserver(std::weak_ptr<int> p_observer)
+{
+  return p_observer.expired();
+} // skipped:unknown weak ownership
+int EmptyObserver()
+{
+  std::weak_ptr<int> observer;
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  owner.reset();
+  return observer.expired() ? 0 : *raw;
+} // ok
+int SwappedObserver()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner, empty;
+  observer.swap(empty);
+  auto hold = empty.lock();
+  owner.reset();
+  return *raw;
+} // ok
+int WeakPromotionThrows()
+{
+  std::weak_ptr<int> observer;
+  std::shared_ptr<int> owner(observer);
+  return *owner;
+} // skipped:throwing weak promotion

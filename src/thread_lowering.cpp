@@ -157,6 +157,11 @@ private:
   const ASTContext *context_;
   ThreadTrace trace_;
   std::map<Object, int> objects_;
+  // Stable factory results in the launching scope each name a distinct allocation.
+  std::map<const VarDecl *, QualType> managed_;
+  bool Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init);
+  Object SharedCopy(const Lane &p_lane, ExprPtr p_init) const;
+  Object Managed(const Lane &p_lane, ExprPtr p_handle) const;
   std::map<const Type *, int> types_;
   int step_{};
   bool atomic_{};
@@ -176,7 +181,7 @@ private:
   Object Resolve(const Lane &p_lane, ExprPtr p_expr);
   Object Member(const Lane &p_lane, const MemberExpr &p_expr) const;
   static Object Named(const Lane &p_lane, const VarDecl *p_var);
-  static Object Pointee(const Lane &p_lane, ExprPtr p_pointer);
+  Object Pointee(const Lane &p_lane, ExprPtr p_pointer) const;
   Object Element(const Lane &p_lane, const ArraySubscriptExpr &p_expr);
   void Record(const Lane &p_lane, Object p_object, SourceLocation p_at, bool p_write);
   void Construct(Lane &p_lane, const CXXConstructExpr &p_ctor, int p_depth);
@@ -206,8 +211,93 @@ private:
   void Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstructExpr &p_ctor);
   void Method(Lane &p_lane, const CXXMemberCallExpr &p_call, int p_depth);
 };
-Object Builder::Pointee(const Lane &p_lane, ExprPtr p_pointer)
+Object Builder::Managed(const Lane &p_lane, ExprPtr p_handle) const
 {
+  const auto key = p_lane.Actual(Variable(p_handle));
+  return managed_.contains(key.base_) && !key.field_ && !key.index_ ? key : Object{};
+}
+Object Builder::SharedCopy(const Lane &p_lane, ExprPtr p_init) const
+{
+  const auto *ctor = dyn_cast_or_null<CXXConstructExpr>(Unwrap(p_init));
+  if (!ctor || !ctor->getConstructor()->isCopyConstructor() || ctor->getNumArgs() != 1 ||
+      StandardType(ctor->getType()) != "shared_ptr")
+  {
+    return {};
+  }
+  return Managed(p_lane, ctor->getArg(0));
+}
+bool Builder::Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init)
+{
+  if (p_var.hasGlobalStorage() || p_var.getType()->isReferenceType())
+  {
+    return false;
+  }
+  if (const auto copy = SharedCopy(p_lane, p_init); copy != Object{})
+  {
+    p_lane.aliases_[&p_var] = copy;
+    return true;
+  }
+  const auto *call = dyn_cast_or_null<CallExpr>(p_init);
+  const auto *fn = call ? call->getDirectCallee() : nullptr;
+  if (!fn || !fn->isInStdNamespace() || !fn->getIdentifier() ||
+      (fn->getName() != "make_unique" && fn->getName() != "make_shared"))
+  {
+    return false;
+  }
+  const auto *spec =
+      dyn_cast_or_null<ClassTemplateSpecializationDecl>(p_var.getType()->getAsCXXRecordDecl());
+  if (!spec || !spec->getTemplateArgs().size() ||
+      spec->getTemplateArgs()[0].getKind() != TemplateArgument::Type)
+  {
+    return false;
+  }
+  const auto type = spec->getTemplateArgs()[0].getAsType();
+  if (type->isArithmeticType())
+  {
+    if (call->getNumArgs() > 1 ||
+        (call->getNumArgs() &&
+         !isa<IntegerLiteral, FloatingLiteral, CXXBoolLiteralExpr>(Unwrap(call->getArg(0)))))
+    {
+      return false;
+    }
+  }
+  else
+  {
+    const auto *record = type->getAsCXXRecordDecl();
+    if (!record || !record->hasDefinition() || !record->isAggregate() || record->isUnion() ||
+        record->getNumBases() || !record->hasTrivialDestructor() || call->getNumArgs())
+    {
+      return false;
+    }
+    for (const auto *field : record->fields())
+    {
+      const auto *init = field->getInClassInitializer();
+      if (!field->getType()->isArithmeticType() || field->isBitField() ||
+          (init && !init->isCXX11ConstantExpr(*context_)))
+      {
+        return false;
+      }
+    }
+  }
+  managed_[&p_var] = type;
+  return true;
+}
+Object Builder::Pointee(const Lane &p_lane, ExprPtr p_pointer) const
+{
+  const auto *expr = Unwrap(p_pointer);
+  if (const auto *op = dyn_cast_or_null<CXXOperatorCallExpr>(expr);
+      op && op->getOperator() == OO_Arrow && op->getNumArgs() == 1)
+  {
+    return Managed(p_lane, op->getArg(0));
+  }
+  if (const auto *call = dyn_cast_or_null<CXXMemberCallExpr>(expr))
+  {
+    const auto *fn = call->getMethodDecl();
+    if (fn && fn->getIdentifier() && fn->getName() == "get" && !call->getNumArgs())
+    {
+      return Managed(p_lane, call->getImplicitObjectArgument());
+    }
+  }
   const auto key = p_lane.Actual(Variable(p_pointer));
   if (key.field_ || key.index_ || !p_lane.pointers_.contains(key.base_))
   {
@@ -247,6 +337,11 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
     {
       expr = binding->getBinding();
     }
+  }
+  if (const auto *op = dyn_cast_or_null<CXXOperatorCallExpr>(expr);
+      op && op->getOperator() == OO_Star && op->getNumArgs() == 1)
+  {
+    return Managed(p_lane, op->getArg(0));
   }
   if (const auto *element = dyn_cast_or_null<ArraySubscriptExpr>(expr))
   {
@@ -300,7 +395,9 @@ Object Builder::Member(const Lane &p_lane, const MemberExpr &p_expr) const
       return {};
     }
   }
-  const auto type = key.base_ ? key.base_->getType() : object->getType();
+  const auto type = managed_.contains(key.base_) ? managed_.at(key.base_)
+                    : key.base_                  ? key.base_->getType()
+                                                 : object->getType();
   if (!HasSingleBase(*context_, ClassOf(type), dyn_cast<CXXRecordDecl>(field->getParent())))
   {
     return {};
@@ -414,6 +511,16 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
       if (capture.getCaptureKind() == LCK_This)
       {
         continue;
+      }
+      if (capture.capturesVariable() && capture.getCaptureKind() == LCK_ByCopy)
+      {
+        const auto copy = SharedCopy(p_parent, expr);
+        const auto *var = dyn_cast<VarDecl>(capture.getCapturedVar());
+        if (var && copy != Object{})
+        {
+          child.aliases_[var->getCanonicalDecl()] = copy;
+          continue;
+        }
       }
       if (!capture.capturesVariable() || !Variable(expr))
       {
@@ -805,6 +912,16 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
           guards.push_back(Mutex(p_lane, key));
         }
       }
+      else if ((type == "unique_ptr" || type == "shared_ptr") && !var->getType()->isReferenceType())
+      {
+        // Earlier destruction, reassignment and unknown constructors can change
+        // identity or synchronize with another thread.
+        if (p_depth || p_lane.id_ || p_lane.call_.isValid() || trace_.workers_.size() != 1 ||
+            !Owner(p_lane, *var, init))
+        {
+          return Gap("unresolved smart pointer");
+        }
+      }
       else if (var->getType().isDestructedType() != QualType::DK_none)
       {
         return Gap("unmodeled thread destructor");
@@ -845,6 +962,11 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
           return Gap("unresolved alias");
         }
         p_lane.aliases_[var] = key;
+      }
+      else if (var->getType()->isPointerType() && isa_and_nonnull<CXXMemberCallExpr>(init) &&
+               Pointee(p_lane, init) != Object{})
+      {
+        p_lane.pointers_[var] = Pointee(p_lane, init);
       }
       else if (var->getType()->isPointerType() && isa_and_nonnull<UnaryOperator>(init) &&
                cast<UnaryOperator>(init)->getOpcode() == UO_AddrOf)
