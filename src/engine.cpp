@@ -28,6 +28,8 @@ struct Value
   Family deleter_{};
   Slot member_{};
   int case_source_{};
+  bool unknown_element_{};
+  bool unknown_length_{};
 };
 struct Storage
 {
@@ -64,7 +66,20 @@ struct State
   int next_predicate_{1};
   bool stop_{};
   bool unnamed_enum_{};
+  bool uncertain_bounds_{};
 };
+Slot Binding(const Storage &p_block, const Value &p_address)
+{
+  if (p_address.member_)
+  {
+    return p_address.member_;
+  }
+  if (const auto it = p_block.fields_.find({p_address.offset_, 0}); it != p_block.fields_.end())
+  {
+    return it->second;
+  }
+  return p_address.offset_ ? 0 : p_block.binding_;
+}
 bool Owner(Kind p_kind)
 {
   return p_kind == Kind::Shared || p_kind == Kind::Unique;
@@ -385,39 +400,53 @@ void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value 
 }
 void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
 {
-  // An opaque callee can replace a slot via its address. Forget the slot,
-  // while leaving any already-dead object dead for its other aliases.
-  for (int depth = 0; p_value.target_; ++depth)
+  // Each exposed slot is cleared before following its old value, including
+  // back-edges through records and pointers to pointers.
+  std::vector<Value> pending{p_value};
+  std::set<int> visited;
+  auto forget = [&](int binding)
   {
-    if (depth >= 32)
-    {
-      Gap("escape depth");
-      report_.skipped_ = true;
-      return;
-    }
-    auto &block = p_state.memory_[p_value.target_];
-    block.transferred_ = true;
-    if (p_value.shared_ && p_value.owns_)
-    {
-      block.external_ = true;
-    }
-    if (!p_opaque || block.ended_)
-    {
-      return;
-    }
-    const auto binding = p_value.member_ ? p_value.member_ : block.binding_;
-    if (!p_value.member_)
-    {
-      block.unknown_ = true;
-    }
-    if (!binding || p_value.offset_)
-    {
-      return;
-    }
     p_state.exposed_.insert(binding);
     auto &slot = p_state.slots_[binding];
-    p_value = std::exchange(
-        slot, Value{.predicate_ = p_state.next_predicate_++, .deleter_ = slot.deleter_});
+    if (slot.target_)
+    {
+      pending.push_back(slot);
+    }
+    slot = Value{.predicate_ = p_state.next_predicate_++, .deleter_ = slot.deleter_};
+  };
+  while (!pending.empty())
+  {
+    const auto value = pending.back();
+    pending.pop_back();
+    if (!value.target_)
+    {
+      continue;
+    }
+    auto &block = p_state.memory_[value.target_];
+    block.transferred_ = true;
+    block.external_ |= value.shared_ && value.owns_;
+    if (!p_opaque || block.ended_)
+    {
+      continue;
+    }
+    if (value.member_)
+    {
+      forget(value.member_);
+      continue;
+    }
+    if (!visited.insert(value.target_).second)
+    {
+      continue;
+    }
+    block.unknown_ = true;
+    if (block.binding_)
+    {
+      forget(block.binding_);
+    }
+    for (const auto &[key, slot] : block.fields_)
+    {
+      forget(slot);
+    }
   }
 }
 void Engine::EscapeFields(State &p_state)
@@ -523,6 +552,7 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
 {
   auto &value = p_state.slots_[p_source];
   auto &frame = p_state.frames_.back();
+  p_state.uncertain_bounds_ |= value.unknown_length_;
   if (value.target_ || value.integer_)
   {
     if (!value.target_ && !*value.integer_)
@@ -589,8 +619,8 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Load:
   {
     const auto &block = p_state.memory_[a.target_];
-    const auto binding = a.member_ ? a.member_ : block.binding_;
-    if (binding && !a.offset_ && !block.unknown_)
+    const auto binding = Binding(block, a);
+    if (binding && !block.unknown_)
     {
       if (p_op.op_ == Op::IndirectOwner)
       {
@@ -618,7 +648,32 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       break;
     }
-    const auto binding = a.member_ ? a.member_ : p_state.memory_[a.target_].binding_;
+    auto &block = p_state.memory_[a.target_];
+    block.length_ = -1;
+    const auto binding = Binding(block, a);
+    if (right && binding && p_op.bytes_ &&
+        slots[frame.slots_[p_op.extent_]].integer_ == p_op.bytes_)
+    {
+      const auto &source_block = p_state.memory_[slots[right].target_];
+      const auto from = Binding(source_block, slots[right]);
+      if (from && !source_block.unknown_ && !slots[binding].owns_)
+      {
+        slots[binding] = Borrow(slots[from]);
+        break;
+      }
+    }
+    // Record keys identify the enclosing object, not exact field byte ranges.
+    if (!a.member_ && !block.fields_.empty())
+    {
+      Gap("bulk field write");
+      for (const auto &[key, slot] : block.fields_)
+      {
+        if (!slots[slot].owns_)
+        {
+          slots[slot] = {};
+        }
+      }
+    }
     if (binding && !slots[binding].owns_)
     {
       slots[binding] = {};
@@ -627,8 +682,17 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   }
   case Op::Store:
   {
-    const auto binding = a.member_ ? a.member_ : p_state.memory_[a.target_].binding_;
-    if (binding && !a.offset_)
+    auto &block = p_state.memory_[a.target_];
+    block.length_ = -1;
+    auto binding = Binding(block, a);
+    if (!binding && p_op.kind_ == Kind::Raw && a.target_ && !block.unknown_ &&
+        (block.family_ == Family::Array || block.family_ == Family::C))
+    {
+      binding = static_cast<int>(slots.size());
+      block.fields_[{a.offset_, 0}] = binding;
+      slots.push_back({});
+    }
+    if (binding)
     {
       slots[binding] = Borrow(slots[right]);
     }
@@ -641,7 +705,14 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   }
   case Op::Field:
   {
-    if (!a.target_ || p_state.memory_[a.target_].unknown_)
+    if (a.unknown_element_)
+    {
+      const auto scratch = frame.base_ + p_op.out_ - 1;
+      frame.slots_[p_op.out_] = scratch;
+      slots[scratch] = {};
+      break;
+    }
+    if (!a.target_)
     {
       Gap("unknown field base");
       report_.skipped_ = true;
@@ -672,7 +743,13 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     auto &fields = p_state.memory_[slots[out].target_].fields_;
     for (const auto &[field, slot] : p_state.memory_[a.target_].fields_)
     {
-      fields[field] = static_cast<int>(slots.size());
+      std::int64_t relative{}, offset{};
+      if (__builtin_sub_overflow(field.first, a.offset_, &relative) || relative < 0 ||
+          relative >= p_op.bytes_ || __builtin_add_overflow(slots[out].offset_, relative, &offset))
+      {
+        continue;
+      }
+      fields[{offset, field.second}] = static_cast<int>(slots.size());
       slots.push_back(slots[slot]);
     }
     break;
@@ -696,7 +773,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     const auto bits = p_op.number_;
     if (!a.integer_)
     {
-      slots[out] = p_op.text_ == "bool" ? a : Value{};
+      // In-place unsigned arithmetic translated the case predicates in Add.
+      const bool arithmetic = source == out && bits >= 32 && p_op.text_ == "unsigned";
+      slots[out] = (arithmetic || p_op.text_ == "bool") ? a : Value{};
+      slots[out].unknown_length_ = a.unknown_length_;
     }
     else if (p_op.text_ == "bool")
     {
@@ -862,6 +942,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     }
     else
     {
+      slots[out].unknown_length_ = true;
       Gap("unknown string length");
     }
     break;
@@ -869,7 +950,16 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Offset:
   {
     const auto index = right ? slots[right].integer_ : std::optional<std::int64_t>(p_op.number_);
-    if (!index || *index < INT32_MIN || *index > INT32_MAX || (right && !p_op.bytes_))
+    const bool symbolic =
+        !index || *index < INT32_MIN || *index > INT32_MAX || (right && !p_op.bytes_);
+    if (p_op.text_ == "element read" &&
+        (symbolic || !a.target_ || p_state.memory_[a.target_].unknown_))
+    {
+      Gap("unknown element read");
+      slots[out] = Value{.unknown_element_ = true};
+      break;
+    }
+    if (symbolic)
     {
       Gap("symbolic element address");
       report_.skipped_ = true;
@@ -884,8 +974,6 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   }
   case Op::Use:
-    // Reads and writes share this event. Discard the initializer fact on either.
-    p_state.memory_[a.target_].length_ = -1;
     if (p_op.extent_ && slots[frame.slots_[p_op.extent_]].integer_ == 0)
     {
       break;
@@ -904,8 +992,8 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       const auto index = right ? slots[right].integer_ : std::optional<std::int64_t>(0);
       const auto width = p_op.extent_ ? slots[frame.slots_[p_op.extent_]].integer_
                                       : std::optional<std::int64_t>(p_op.bytes_);
-      if (block.unknown_ || !block.bytes_ || !index || !width || *width <= 0 ||
-          *index > INT32_MAX || *index < INT32_MIN)
+      if (p_state.uncertain_bounds_ || block.unknown_ || !block.bytes_ || !index || !width ||
+          *width <= 0 || *index > INT32_MAX || *index < INT32_MIN)
       {
         break;
       }
@@ -967,7 +1055,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
                                                                  : "opaque call");
     for (const auto slot : p_state.exposed_)
     {
-      Escape(p_state, slots[slot], false);
+      Escape(p_state, slots[slot], true);
       slots[slot] = Value{.predicate_ = p_state.next_predicate_++};
     }
     for (auto arg : p_op.args_)
@@ -1000,6 +1088,11 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Test:
   {
     const auto integer = a.target_ ? std::optional<std::int64_t>(1) : a.integer_;
+    if (a.unknown_length_ || slots[right].unknown_length_)
+    {
+      slots[out] = Value{.unknown_length_ = true};
+      break;
+    }
     if (right && (!integer || !slots[right].integer_))
     {
       slots[out] = Value{.predicate_ = p_state.next_predicate_++};
@@ -1076,7 +1169,11 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   }
   case Op::Add:
-    if (a.integer_)
+    if (a.unknown_length_)
+    {
+      slots[out] = a;
+    }
+    else if (a.integer_)
     {
       slots[out] = Value{.integer_ = *a.integer_ + p_op.number_};
     }

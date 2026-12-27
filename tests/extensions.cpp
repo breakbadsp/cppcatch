@@ -621,3 +621,229 @@ void InitializedTable()
   delete table[0];
   delete[] table;
 } // partial:array element initialization
+int CopyLiveElement()
+{
+  Entry rows[2];
+  rows[0].ptr = new int;
+  rows[1].ptr = new int(3);
+  delete rows[0].ptr;
+  Entry e = rows[1];
+  int v = *e.ptr;
+  delete rows[1].ptr;
+  return v;
+} // ok
+int CopyDeadElement()
+{
+  Entry rows[2];
+  rows[0].ptr = nullptr;
+  rows[1].ptr = new int;
+  delete rows[1].ptr;
+  Entry e = rows[1];
+  return *e.ptr;
+} // CC001
+int **publishedSlot;
+int GlobalAddressRefresh()
+{
+  int *p = nullptr;
+  publishedSlot = &p;
+  p = new int;
+  delete p;
+  RefreshAddress();
+  return *p;
+} // partial:opaque call
+Entry *publishedEntry;
+int GlobalFieldRefresh()
+{
+  Entry e{new int};
+  publishedEntry = &e;
+  delete e.ptr;
+  RefreshAddress();
+  return *e.ptr;
+} // partial:opaque call
+int OldAliasAfterRefresh()
+{
+  int *p = new int;
+  int *old = p;
+  publishedSlot = &p;
+  delete p;
+  RefreshAddress();
+  return *old;
+} // partial:opaque call+CC001
+void ReplaceFirst()
+{
+  auto **t = new int *[1];
+  t[0] = new int;
+  delete t[0];
+  *t = new int(2);
+  int v = *t[0];
+  delete t[0];
+  delete[] t;
+} // ok
+void ReplaceSecond()
+{
+  auto **t = new int *[2];
+  t[1] = new int;
+  delete t[1];
+  *(t + 1) = new int(2);
+  delete t[1];
+  delete[] t;
+} // ok
+int ReadIndirect()
+{
+  auto **t = new int *[2];
+  t[1] = new int;
+  delete t[1];
+  return **(t + 1);
+} // CC001
+int ReplaceBytes(int *p)
+{
+  auto **t = new int *[1];
+  t[0] = new int;
+  delete t[0];
+  std::memcpy(t, &p, sizeof p);
+  int v = *t[0];
+  delete[] t;
+  return v;
+} // ok
+int Names(char **names)
+{
+  int *p = new int;
+  delete p;
+  char *n = names[0];
+  return *p;
+} // partial:unknown element read+CC001
+int IndexedNames(int i)
+{
+  int *p = new int;
+  delete p;
+  char *names[2]{};
+  char *n = names[i];
+  return *p;
+} // partial:unknown element read+CC001
+int IndexedRow(int i)
+{
+  int *p = new int;
+  delete p;
+  Entry rows[2]{};
+  int *q = rows[i].ptr;
+  return *p;
+} // partial:unknown element read+CC001
+void CopyByLength()
+{
+  char source[] = "abc";
+  char dest[4]{};
+  for (std::size_t i = 0; i < std::strlen(source); ++i)
+  {
+    dest[i] = source[i];
+  }
+} // ok
+void CopyByLengthOverrun()
+{
+  char source[] = "abc";
+  char dest[2]{};
+  for (std::size_t i = 0; i < std::strlen(source); ++i)
+  {
+    dest[i] = source[i];
+  }
+} // CC009
+void ShiftedSwitchUnsigned(unsigned key)
+{
+  auto *p = new int;
+  switch (key)
+  {
+  case 1:
+    delete p;
+    p = nullptr;
+  }
+  key = key + 1;
+  switch (key)
+  {
+  case 2:
+    break;
+  default:
+    delete p;
+  }
+} // ok
+int CopyStalePointer()
+{
+  auto **t = new int *[1];
+  t[0] = nullptr;
+  auto *p = new int;
+  std::memcpy(t, &p, sizeof p);
+  delete p;
+  return *t[0];
+} // CC001
+int CopyBesideDeadPointer(int *p)
+{
+  auto **t = new int *[2];
+  t[0] = new int;
+  t[1] = nullptr;
+  delete t[0];
+  std::memmove(t + 1, &p, sizeof p);
+  return *t[0];
+} // CC001
+int EmptyWrite(int *p)
+{
+  auto **t = new int *[1];
+  t[0] = new int;
+  delete t[0];
+  std::memcpy(t, &p, 0);
+  return *t[0];
+} // CC001
+void CopyThroughPointer()
+{
+  auto **t = new int *[1];
+  *t = new int;
+  delete t[0];
+  delete[] t;
+} // ok
+void ReleaseEntry(Entry e)
+{
+  delete e.ptr;
+} // ok
+void ReleaseSecond()
+{
+  Entry rows[2];
+  rows[0].ptr = new int;
+  rows[1].ptr = new int;
+  ReleaseEntry(rows[1]);
+  delete rows[0].ptr;
+} // ok
+int UnknownLengthGuard()
+{
+  char source[] = "abc";
+  char dest[2]{};
+  source[1] = 0;
+  if (std::strlen(source) > 2)
+  {
+    return dest[2];
+  }
+  return 0;
+} // partial:unknown string length
+void UnknownWrite(int i)
+{
+  Entry rows[2];
+  rows[i].ptr = nullptr;
+} // skipped:symbolic element address
+int ReplaceRow()
+{
+  Entry rows[2];
+  rows[1].ptr = new int(5);
+  Entry snapshot = rows[1];
+  rows[1].ptr = nullptr;
+  int value = *snapshot.ptr;
+  delete snapshot.ptr;
+  return value;
+} // ok
+int ReadReplacedPointer()
+{
+  auto **t = new int *[1];
+  t[0] = new int;
+  delete t[0];
+  auto *p = new int(7);
+  std::memcpy(t, &p, sizeof p);
+  int value = **t;
+  delete t[0];
+  delete[] t;
+  return value;
+} // ok

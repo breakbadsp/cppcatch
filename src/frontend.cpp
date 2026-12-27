@@ -219,7 +219,7 @@ private:
   void Declare(const VarDecl &p_decl);
   void Convert(Slot p_out, Slot p_in, QualType p_type, SourceLocation p_at);
   [[nodiscard]] std::optional<int> Literal(ExprPtr p_expr) const;
-  Slot ExprSlot(ExprPtr p_expr, bool p_bind = false);
+  Slot ExprSlot(ExprPtr p_expr, bool p_bind = false, bool p_write = false);
   Slot LowerCall(const CallExpr &p_call, bool p_bind);
   Slot Construct(const CXXConstructExpr &p_ctor);
   Slot Binary(const BinaryOperator &p_expr);
@@ -735,7 +735,7 @@ void Lower::Declare(const VarDecl &p_decl)
              cast<CXXConstructExpr>(Strip(init))->getConstructor()->isTrivial())
     {
       const auto src = ExprSlot(cast<CXXConstructExpr>(Strip(init))->getArg(0));
-      Emit(Op::CopyFields, at, addresses_[slot], src);
+      Emit(Op::CopyFields, at, addresses_[slot], src).bytes_ = Bytes(type);
     }
     else if (init)
     {
@@ -1106,7 +1106,7 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
   if (p_expr.isCompoundAssignmentOp())
   {
     const auto right = ExprSlot(rhs);
-    const auto left = ExprSlot(lhs);
+    const auto left = ExprSlot(lhs, false, true);
     if (!isa<DeclRefExpr, MemberExpr>(Strip(lhs)) || references_.contains(left))
     {
       Emit(Op::Clobber, at, 0, left);
@@ -1132,7 +1132,8 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     const auto *indirect = dyn_cast<UnaryOperator>(Strip(lhs));
     const bool dereference = indirect && indirect->getOpcode() == UO_Deref;
     const bool returned_slot = lhs->getType()->isPointerType() && isa<CallExpr>(Strip(lhs));
-    const auto left = dereference ? ExprSlot(indirect->getSubExpr()) : ExprSlot(lhs, returned_slot);
+    const auto left =
+        dereference ? ExprSlot(indirect->getSubExpr()) : ExprSlot(lhs, returned_slot, true);
     if (dereference)
     {
       Emit(Op::Use, at, 0, left).bytes_ = Bytes(lhs->getType());
@@ -1219,7 +1220,7 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
   }
   return Unknown(at);
 }
-Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
+Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
 {
   if (!p_expr || failed_)
   {
@@ -1440,7 +1441,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       ExprSlot(unary->getSubExpr());
       return Unknown(at);
     }
-    const auto value = ExprSlot(unary->getSubExpr());
+    const auto value = ExprSlot(unary->getSubExpr(), false, unary->isIncrementDecrementOp());
     if (opcode == UO_Deref)
     {
       if (!p_bind && IsOwner(Classify(unary->getType())))
@@ -1474,6 +1475,13 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     }
     if (unary->isIncrementDecrementOp())
     {
+      if (unary->getType()->isIntegerType() &&
+          (isa<ArraySubscriptExpr, UnaryOperator>(Strip(unary->getSubExpr())) ||
+           references_.contains(value)))
+      {
+        Emit(Op::Clobber, at, 0, value);
+        return Unknown(at);
+      }
       Slot result = value;
       if (unary->isPostfix())
       {
@@ -1508,7 +1516,12 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       const auto width = Bytes(index->getType());
       Emit(Op::Use, at, 0, base, position).bytes_ = width;
       const auto address = Fresh();
-      Emit(Op::Offset, at, address, base, position).bytes_ = width;
+      auto &offset = Emit(Op::Offset, at, address, base, position);
+      offset.bytes_ = width;
+      if (!p_write && !IsOwner(Classify(index->getType())))
+      {
+        offset.text_ = "element read";
+      }
       if (index->getType()->isPointerType() || IsOwner(Classify(index->getType())))
       {
         // Field ID zero is reserved for the value in a pointer or owner element.
@@ -1538,7 +1551,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
   }
   if (const auto *field = dyn_cast<MemberExpr>(expr))
   {
-    const auto base = ExprSlot(field->getBase());
+    const auto base = ExprSlot(field->getBase(), false, p_write || p_bind);
     if (field->isArrow() || !p_bind)
     {
       Emit(Op::Use, at, 0, base);
@@ -1705,7 +1718,7 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
   if (p_ctor.getConstructor()->isTrivial() && p_ctor.getConstructor()->isCopyOrMoveConstructor())
   {
     const auto copy = Local(at, Family::Stack, true);
-    Emit(Op::CopyFields, at, copy, source);
+    Emit(Op::CopyFields, at, copy, source).bytes_ = Bytes(p_ctor.getType());
     return copy;
   }
   if (isa<CXXTemporaryObjectExpr>(&p_ctor))
@@ -1814,7 +1827,16 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       {
         Emit(Op::Use, at, 0, second).extent_ = args[2];
       }
-      Emit(Op::Clobber, at, 0, first).extent_ = args[2];
+      auto &write = Emit(Op::Clobber, at, 0, first);
+      write.extent_ = args[2];
+      const auto dest = Strip(p_call.getArg(0))->getType();
+      const auto src = Strip(p_call.getArg(1))->getType();
+      if (name != "memset" && dest->isPointerType() && dest->getPointeeType()->isPointerType() &&
+          context_->hasSameUnqualifiedType(dest, src))
+      {
+        write.b_ = second;
+        write.bytes_ = Bytes(dest->getPointeeType());
+      }
       return first;
     }
     if (name == "free")
@@ -2109,7 +2131,9 @@ void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
         Address(slot, param->getLocation());
         if (kind == Kind::Plain && type->isRecordType())
         {
-          Emit(Op::CopyFields, param->getLocation(), addresses_[slot], slot).number_ = 1;
+          auto &copy = Emit(Op::CopyFields, param->getLocation(), addresses_[slot], slot);
+          copy.number_ = 1;
+          copy.bytes_ = Bytes(type);
         }
       }
     }
