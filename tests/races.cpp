@@ -476,3 +476,825 @@ void SameObject()
   std::jthread worker([] { ++counter.x; });
   ++counter.x;
 } // CC010
+struct Tally
+{
+  int count{};
+  int other{};
+  void Bump()
+  {
+    ++count;
+  }
+  void Nested()
+  {
+    Bump();
+  }
+  int Read()
+  {
+    return count;
+  }
+};
+struct Safe
+{
+  std::mutex m;
+  int count = 0;
+  void Bump()
+  {
+    std::lock_guard guard(m);
+    ++count;
+  }
+};
+void Assign(int &x, int value)
+{
+  x = value;
+}
+void AssignTwice(int &x)
+{
+  Assign(x, 1);
+  Assign(x, 2);
+}
+void AssignLocked(std::mutex &m, int &x)
+{
+  std::lock_guard guard(m);
+  AssignTwice(x);
+}
+void HelperOverlap()
+{
+  int x = 0;
+  std::jthread worker([&] { AssignTwice(x); });
+  Assign(x, 3);
+} // CC010
+void HelperJoined()
+{
+  int x = 0;
+  std::jthread worker([&] { AssignTwice(x); });
+  worker.join();
+  Assign(x, 3);
+} // ok
+void HelperOtherObject()
+{
+  int x = 0, y = 0;
+  std::jthread worker([&] { AssignTwice(x); });
+  AssignTwice(y);
+} // ok
+void HelperCommonLock()
+{
+  std::mutex m;
+  int x = 0;
+  std::jthread worker([&] { AssignLocked(m, x); });
+  AssignLocked(m, x);
+} // ok
+void HelperOtherLock()
+{
+  std::mutex m, n;
+  int x = 0;
+  std::jthread worker([&] { AssignLocked(m, x); });
+  AssignLocked(n, x);
+} // CC010
+void HelperCallerLock()
+{
+  std::mutex m;
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard guard(m);
+        AssignTwice(x);
+      });
+  AssignLocked(m, x);
+} // ok
+std::mutex gate;
+void ReleaseAround(int &x)
+{
+  gate.unlock();
+  ++x;
+  gate.lock();
+}
+// The parameter keeps this out of the TSan run, where the lock usually orders both writes.
+void HelperReleasesLock(int start)
+{
+  int x = start;
+  std::jthread worker(
+      [&]
+      {
+        gate.lock();
+        ReleaseAround(x);
+        gate.unlock();
+      });
+  std::lock_guard guard(gate);
+  ++x;
+} // CC010
+void HelperLocals()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        int y = 0;
+        AssignTwice(y);
+      });
+  int y = 0;
+  AssignTwice(y);
+  ++x;
+} // ok
+void HelperArgumentRead()
+{
+  int x = 0, y = 0;
+  std::jthread worker([&] { ++x; });
+  Assign(y, x);
+} // CC010
+void ReadLocked(const long &value)
+{
+  std::lock_guard guard(gate);
+  long copy = value;
+}
+void ConvertedBeforeLock()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard guard(gate);
+        ++x;
+      });
+  ReadLocked(x);
+} // CC010
+void CountCalls()
+{
+  static int calls = 0;
+  ++calls;
+}
+void HelperStatic()
+{
+  std::jthread worker([] { CountCalls(); });
+  CountCalls();
+} // CC010
+void MethodOverlap()
+{
+  Tally t;
+  std::jthread worker([&] { t.Nested(); });
+  int copy = t.Read();
+} // CC010
+void MethodOtherObject()
+{
+  Tally t, u;
+  std::jthread worker([&] { t.Nested(); });
+  int copy = u.Read();
+} // ok
+void MethodOtherField()
+{
+  Tally t;
+  std::jthread worker([&] { t.Nested(); });
+  ++t.other;
+} // ok
+void MethodPointer()
+{
+  Tally t;
+  Tally *p = &t;
+  std::jthread worker([&] { p->Nested(); });
+  ++t.count;
+} // CC010
+void MethodLocked()
+{
+  Safe s;
+  std::jthread worker([&] { s.Bump(); });
+  s.Bump();
+} // ok
+void MethodLockBypassed()
+{
+  Safe s;
+  std::jthread worker([&] { s.Bump(); });
+  ++s.count;
+} // CC010
+void MethodDistinctOwners()
+{
+  Safe s, t;
+  std::jthread worker([&] { s.Bump(); });
+  t.Bump();
+} // ok
+void PointerField()
+{
+  Tally t;
+  Tally *p = &t;
+  std::jthread worker([&] { ++p->count; });
+  ++t.count;
+} // CC010
+void PointerOtherField()
+{
+  Tally t;
+  Tally *p = &t;
+  std::jthread worker([&] { ++p->count; });
+  ++t.other;
+} // ok
+void AggregateRead()
+{
+  Tally t;
+  std::jthread worker([&] { ++t.other; });
+  Tally copy = t;
+} // CC010
+void AggregateJoined()
+{
+  Tally t;
+  std::jthread worker([&] { ++t.other; });
+  worker.join();
+  Tally copy = t;
+} // ok
+void AggregateOtherObject()
+{
+  Tally t, u;
+  std::jthread worker([&] { ++t.other; });
+  Tally copy = u;
+} // ok
+constexpr int kLast = 1;
+void ElementOverlap()
+{
+  int values[2]{};
+  std::jthread worker([&] { ++values[kLast]; });
+  ++values[1];
+} // CC010
+void ElementJoined()
+{
+  int values[2]{};
+  std::jthread worker([&] { ++values[1]; });
+  worker.join();
+  ++values[1];
+} // ok
+void ElementDistinct()
+{
+  int values[2]{};
+  std::jthread worker([&] { AssignTwice(values[0]); });
+  AssignTwice(values[1]);
+} // ok
+void ElementReference()
+{
+  int values[2]{};
+  int &last = values[1];
+  std::jthread worker([&] { ++last; });
+  ++values[1];
+} // CC010
+void ElementOtherReference()
+{
+  int values[2]{};
+  int &last = values[1];
+  std::jthread worker([&] { ++last; });
+  ++values[0];
+} // ok
+void ElementParameters(int (&p)[2], int (&q)[2])
+{
+  std::jthread worker([&] { ++p[0]; });
+  ++q[1];
+} // ok
+void ElementMayAlias(int (&p)[2], int &q)
+{
+  std::jthread worker([&] { ++p[0]; });
+  ++q;
+} // partial:unresolved data identity
+void ElementUnknown(int i)
+{
+  int values[2]{};
+  std::jthread worker([&] { ++values[i]; });
+  ++values[0];
+} // partial:unresolved array element
+void CastRead()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  int copy = static_cast<const int &>(x);
+} // CC010
+void CommaOrder()
+{
+  int x = 0;
+  std::jthread worker([&] { gate.lock(), ++x, gate.unlock(); });
+  std::lock_guard guard(gate);
+  ++x;
+} // ok
+struct Linked
+{
+  int first = 1;
+  int second = first;
+  void Build()
+  {
+    std::jthread worker([this] { ++first; });
+    Linked local;
+  } // partial:unresolved memory access
+};
+int &shared_name = shared;
+void NamedGlobal()
+{
+  std::jthread worker([] { ++shared_name; });
+  ++shared;
+} // partial:unresolved data identity
+void Forever(int &x)
+{
+  ++x;
+  Forever(x);
+}
+void RecursiveHelper()
+{
+  int x = 0;
+  std::jthread worker([&] { Forever(x); });
+  ++x;
+} // partial:recursive thread helper
+void HoldGate()
+{
+  gate.lock();
+}
+void HelperKeepsLock()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        HoldGate();
+        ++x;
+        gate.unlock();
+      });
+  ++x;
+} // partial:unbalanced helper lock
+void MaybeWrite(int &x, bool skip)
+{
+  if (skip)
+  {
+    return;
+  }
+  ++x;
+}
+void HelperBranch()
+{
+  int x = 0;
+  std::jthread worker([&] { MaybeWrite(x, false); });
+  ++x;
+} // partial:thread control flow
+struct Buffer
+{
+  int size{};
+  int data[2]{};
+};
+void AggregateArrayField()
+{
+  Buffer b;
+  std::jthread worker([&] { ++b.size; });
+  Buffer copy = b;
+} // partial:unsupported aggregate field
+struct Base
+{
+  int x{};
+  virtual void Bump()
+  {
+    ++x;
+  }
+};
+void VirtualMethod(Base &b)
+{
+  std::jthread worker([&] { b.Bump(); });
+  ++b.x;
+} // partial:unresolved helper receiver
+void MethodJoined()
+{
+  Tally t;
+  std::jthread worker([&] { t.Nested(); });
+  worker.join();
+  t.Nested();
+} // ok
+void FieldReference()
+{
+  Tally t;
+  int &count = t.count;
+  std::jthread worker([&] { ++count; });
+  t.Bump();
+} // CC010
+void FieldOtherReference()
+{
+  Tally t;
+  int &other = t.other;
+  std::jthread worker([&] { ++other; });
+  t.Bump();
+} // ok
+void ElementBinding()
+{
+  int values[2]{};
+  auto &[first, last] = values;
+  std::jthread worker([&] { ++values[1]; });
+  AssignTwice(last);
+} // CC010
+void WorkerCopy()
+{
+  int x = 0;
+  std::jthread worker(
+      [x]
+      {
+        int y = 0;
+        Assign(y, x);
+      });
+  AssignTwice(x);
+} // ok
+void Store(int *slot, int value)
+{
+  *slot = value;
+}
+void Forward(int *slot)
+{
+  Store(slot, 1);
+}
+void PointerArgument()
+{
+  int x = 0;
+  std::jthread worker([&] { Forward(&x); });
+  Store(&x, 2);
+} // CC010
+void PointerArgumentJoined()
+{
+  int x = 0;
+  std::jthread worker([&] { Forward(&x); });
+  worker.join();
+  Store(&x, 2);
+} // ok
+void PointerArgumentOther()
+{
+  int x = 0, y = 0;
+  std::jthread worker([&] { Forward(&x); });
+  Forward(&y);
+} // ok
+void PointerArgumentElement()
+{
+  int values[2]{};
+  int *last = &values[1];
+  std::jthread worker([&] { Forward(last); });
+  Store(&values[0], 2);
+} // ok
+void PointerArgumentUnknown(int *slot)
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  Store(slot, 2);
+} // partial:unresolved helper argument
+class Dial
+{
+public:
+  void Set(int value)
+  {
+    level_ = value;
+  }
+  int Level() const
+  {
+    return level_;
+  }
+  int Limit() const
+  {
+    return limit_;
+  }
+
+private:
+  int level_ = 1;
+  int limit_ = 9;
+};
+void PrivateField()
+{
+  Dial dial;
+  std::jthread worker([&] { dial.Set(2); });
+  int level = dial.Level();
+} // CC010
+void PrivateOtherField()
+{
+  Dial dial;
+  std::jthread worker([&] { dial.Set(2); });
+  int limit = dial.Limit();
+} // ok
+void PrivateFieldCopy()
+{
+  Dial dial;
+  std::jthread worker([&] { dial.Set(2); });
+  Dial copy = dial;
+} // CC010
+// Clang does not capture a reference with a constant initializer.
+void UncapturedReference()
+{
+  int &alias = shared;
+  std::jthread worker([&] { ++alias; });
+  ++shared;
+} // CC010
+void UncapturedReferenceHelper()
+{
+  int &alias = shared;
+  std::jthread worker([&] { AssignTwice(alias); });
+  AssignTwice(alias);
+} // CC010
+Tally tallies;
+void UncapturedReferenceMethod()
+{
+  Tally &alias = tallies;
+  std::jthread worker([&] { alias.Bump(); });
+  alias.Bump();
+} // CC010
+void UncapturedReferenceField()
+{
+  int &alias = tallies.count;
+  std::jthread worker([&] { ++alias; });
+  ++tallies.count;
+} // CC010
+void UncapturedReferenceOtherField()
+{
+  int &alias = tallies.count;
+  std::jthread worker([&] { ++alias; });
+  ++tallies.other;
+} // ok
+int shared_values[2];
+void UncapturedReferenceElement()
+{
+  int &alias = shared_values[0];
+  std::jthread worker([&] { ++alias; });
+  ++shared_values[0];
+} // CC010
+void UncapturedReferenceArray()
+{
+  int (&alias)[2] = shared_values;
+  std::jthread worker([&] { ++alias[0]; });
+  ++shared_values[1];
+} // ok
+void ReferenceCopy()
+{
+  int x = 0;
+  int &alias = x;
+  std::jthread worker([alias] { int copy = alias; });
+  ++x;
+} // ok
+void TemporaryShared()
+{
+  int &&value = 0;
+  std::jthread worker([&] { ++value; });
+  ++value;
+} // CC010
+thread_local int &thread_name = shared;
+void ThreadLocalReference()
+{
+  std::jthread worker([] { ++thread_name; });
+  ++shared;
+} // partial:unresolved memory access
+void WriteExtern()
+{
+  extern int &shared_name;
+  ++shared_name;
+}
+void ExternReferenceHelper()
+{
+  std::jthread worker([] { WriteExtern(); });
+  ++shared;
+} // partial:unresolved data identity
+void ExternReference()
+{
+  extern int &shared_name;
+  std::jthread worker([] { ++shared_name; });
+  worker.join();
+  ++shared_name;
+} // ok
+struct Part
+{
+  int value;
+  void Bump()
+  {
+    ++value;
+  }
+};
+struct Left : Part
+{
+};
+struct Right : Part
+{
+};
+struct Both : Left, Right
+{
+  void Run()
+  {
+    std::jthread worker([this] { Left::Bump(); });
+    Right::Bump();
+  } // partial:unresolved helper receiver
+};
+void InheritedField()
+{
+  Left part{};
+  std::jthread worker([&] { ++part.value; });
+  part.Bump();
+} // CC010
+void RepeatedBase()
+{
+  Both both{};
+  std::jthread worker([&] { both.Left::value = 1; });
+  both.Right::value = 2;
+} // partial:unresolved memory access
+void RepeatedBaseHelper()
+{
+  Both both{};
+  std::jthread worker([&] { AssignTwice(both.Left::value); });
+  AssignTwice(both.Right::value);
+} // partial:unresolved helper argument
+void RepeatedBaseReference()
+{
+  Both both{};
+  Left &left = both;
+  Right &right = both;
+  std::jthread worker([&] { ++left.value; });
+  ++right.value;
+} // partial:unresolved memory access
+struct Snapshot
+{
+  int value = shared;
+};
+void InitializerReadsGlobal()
+{
+  std::jthread worker([] { ++shared; });
+  Snapshot copy;
+} // CC010
+void InitializerAfterJoin()
+{
+  std::jthread worker([] { ++shared; });
+  worker.join();
+  Snapshot copy;
+} // ok
+void BumpTally(Tally &tally)
+{
+  tally.Bump();
+}
+void WorkersShareHelper()
+{
+  Tally t;
+  std::jthread first([&] { BumpTally(t); });
+  std::jthread second([&] { BumpTally(t); });
+} // CC010
+void WorkersSplitHelper()
+{
+  Tally t, u;
+  std::jthread first([&] { BumpTally(t); });
+  std::jthread second([&] { BumpTally(u); });
+} // ok
+void WorkersInSequence()
+{
+  Tally t;
+  {
+    std::jthread first([&] { BumpTally(t); });
+  }
+  std::jthread second([&] { BumpTally(t); });
+} // ok
+void WorkerFunctionCallsHelper()
+{
+  int x = 0;
+  std::jthread worker(AssignTwice, std::ref(x));
+  int copy = x;
+} // CC010
+void WorkerFunctionOtherObject()
+{
+  int x = 0, y = 0;
+  std::jthread worker(AssignTwice, std::ref(x));
+  AssignTwice(y);
+} // ok
+void ReadBoth(const int &a, const int &b)
+{
+  int sum = a + b;
+}
+void HelperReadsOnly()
+{
+  int x = 0;
+  std::jthread worker([&] { ReadBoth(x, x); });
+  ReadBoth(x, 1);
+} // ok
+void HelperReadsWritten()
+{
+  int x = 0, y = 0;
+  std::jthread worker([&] { ReadBoth(y, x); });
+  ++x;
+} // CC010
+void PointerToField()
+{
+  Tally t;
+  int *count = &t.count;
+  std::jthread worker([&] { Store(count, 1); });
+  t.Bump();
+} // CC010
+void PointerToOtherField()
+{
+  Tally t;
+  int *other = &t.other;
+  std::jthread worker([&] { Store(other, 1); });
+  t.Bump();
+} // ok
+void ListInitializerReadsGlobal()
+{
+  std::jthread worker([] { ++shared; });
+  Snapshot copy{};
+} // CC010
+void LocalClassReference()
+{
+  int &alias = shared;
+  struct Writer
+  {
+    int unused{};
+    void Run()
+    {
+      ++alias;
+    }
+  };
+  Writer writer;
+  std::jthread worker([&] { writer.Run(); });
+  ++shared;
+} // partial:unresolved memory access
+void LockedFieldReference()
+{
+  Safe s;
+  int &count = s.count;
+  std::jthread worker([&] { s.Bump(); });
+  std::lock_guard guard(s.m);
+  ++count;
+} // ok
+void WorkersShareLockedObject()
+{
+  Safe s;
+  std::jthread first([&] { s.Bump(); });
+  std::jthread second([&] { s.Bump(); });
+  first.join();
+  second.join();
+  int copy = s.count;
+} // ok
+void CopyBesideReference()
+{
+  int x = 0;
+  int &alias = x;
+  std::jthread worker([x, &alias] { alias = x + 1; });
+  ++x;
+} // CC010
+void CopyBesideReferenceHelper()
+{
+  int x = 0;
+  int &alias = x;
+  std::jthread worker([=, &alias] { Assign(alias, x); });
+  ++x;
+} // CC010
+void ReferenceToCopy()
+{
+  int x = 0;
+  std::jthread worker(
+      [x]() mutable
+      {
+        int &own = x;
+        AssignTwice(own);
+      });
+  ++x;
+} // ok
+// A by-copy capture of this reference still names the global inside the worker.
+void CopiedGlobalReference()
+{
+  int &alias = shared;
+  std::jthread worker([alias] { int copy = alias; });
+  ++shared;
+} // CC010
+void CopiedGlobalReferenceHelper()
+{
+  int &alias = shared;
+  std::jthread worker([alias] { ReadBoth(alias, 1); });
+  ++shared;
+} // CC010
+void InitCaptureOfReference()
+{
+  int &alias = shared;
+  std::jthread worker([copy = alias] { ReadBoth(copy, 1); });
+  ++shared;
+} // ok
+void ReferenceToWorkerLocal()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        int y = 0;
+        int &own = y;
+        ++own;
+        ++x;
+      });
+  ++x;
+} // CC010
+void ReferenceToWorkerLocalSafe()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        int y = 0;
+        const int &own = y;
+        ReadBoth(own, y);
+      });
+  ++x;
+} // ok
+void BumpValue(int value)
+{
+  int &own = value;
+  ++own;
+  ++shared;
+}
+void ReferenceToWorkerParameter()
+{
+  std::jthread worker(BumpValue, 1);
+  ++shared;
+} // CC010
+void ReferenceToHelperParameter()
+{
+  std::jthread worker([] { BumpValue(1); });
+  worker.join();
+  BumpValue(2);
+} // ok

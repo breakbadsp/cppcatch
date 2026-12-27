@@ -1,6 +1,7 @@
 """Run the CppCatch accuracy and coverage benchmark. Requires Python 3.11+."""
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -257,12 +258,13 @@ def main():
     parser.add_argument("--database", type=Path, default=ROOT / "build")
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--jobs", type=int, default=1, help="units measured at once, distorts timings")
     parser.add_argument("--gate", action="store_true", help="require all provisional targets")
     args = parser.parse_args()
     if args.gate and args.repeat < 2:
         parser.error("--gate requires at least two repetitions")
-    if args.repeat < 1 or args.timeout < 1:
-        parser.error("repeat and timeout must be positive")
+    if args.repeat < 1 or args.timeout < 1 or args.jobs < 1:
+        parser.error("repeat, timeout and jobs must be positive")
     if args.baseline and args.baseline.resolve() == args.output.resolve():
         parser.error("use a separate output for comparison")
     binary_hash = digest(args.binary)
@@ -278,17 +280,18 @@ def main():
                    "database": lambda: database_cases(args.database.resolve())}
         for suite in dict.fromkeys(args.suite):
             start = len(rows)
-            for case in sources[suite]():
-                row = measure(args.binary.resolve(), case, args.repeat, args.timeout)
-                # Preserve virtual source names across runs with different temporary roots.
-                rows.append(json.loads(json.dumps(row).replace(work, "<corpus>")))
+            with ThreadPoolExecutor(args.jobs) as pool:
+                for row in pool.map(lambda case: measure(args.binary.resolve(), case, args.repeat,
+                                                         args.timeout), sources[suite]()):
+                    # Preserve virtual source names across runs with different temporary roots.
+                    rows.append(json.loads(json.dumps(row).replace(work, "<corpus>")))
             if start == len(rows):
                 raise ValueError(f"empty corpus: {suite}")
     groups = {group: summary([r for r in rows if r["group"] == group])
               for group in sorted({r["group"] for r in rows})}
     if binary_hash != digest(args.binary):
         raise ValueError("analyzer binary changed while benchmarking")
-    report = {"format": 1, "binary": binary_hash, "repeat": args.repeat,
+    report = {"format": 1, "binary": binary_hash, "repeat": args.repeat, "jobs": args.jobs,
               "groups": groups, "units": rows, "targets": TARGETS}
     previous = json.loads(args.baseline.read_text()) if args.baseline else None
     if previous is not None:

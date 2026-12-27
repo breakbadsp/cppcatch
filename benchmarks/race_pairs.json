@@ -1,0 +1,274 @@
+{
+  "development": {
+    "prelude": "#include <thread>\n#include <atomic>\n#include <mutex>\n#include <memory>\n#include <vector>\n#include <cstdlib>\nstruct Pair { int x{}; void Inc(){++x;} };\nvoid Increment(int &x){ ++x; }\n",
+    "cases": [
+      {
+        "name": "Scalar",
+        "setup": "int x{};",
+        "worker": "++x;",
+        "racing": "++x;"
+      },
+      {
+        "name": "StableAlias",
+        "setup": "int x{}; int &y=x;",
+        "worker": "++y;",
+        "racing": "++x;"
+      },
+      {
+        "name": "Field",
+        "setup": "Pair p{};",
+        "worker": "++p.x;",
+        "racing": "++p.x;"
+      },
+      {
+        "name": "Indirect",
+        "setup": "int x{}; auto *p=&x;",
+        "worker": "++*p;",
+        "racing": "++x;"
+      },
+      {
+        "name": "Array",
+        "setup": "int x[2]{};",
+        "worker": "++x[1];",
+        "racing": "++x[1];"
+      },
+      {
+        "name": "Helper",
+        "setup": "int x{};",
+        "worker": "Increment(x);",
+        "racing": "++x;"
+      },
+      {
+        "name": "Loop",
+        "setup": "int x{};",
+        "worker": "for (int i=0;i<2;++i) ++x;",
+        "racing": "++x;"
+      },
+      {
+        "name": "Conditional",
+        "setup": "int x{}; bool ready=true;",
+        "worker": "if(ready) ++x;",
+        "racing": "++x;"
+      },
+      {
+        "name": "Vector",
+        "setup": "std::vector<int> x(1);",
+        "worker": "++x[0];",
+        "racing": "++x[0];"
+      },
+      {
+        "name": "Shared",
+        "setup": "auto x=std::make_shared<int>(1);",
+        "worker": "++*x;",
+        "racing": "++*x;"
+      },
+      {
+        "name": "UnrelatedAtomic",
+        "setup": "int x{}; std::atomic<int> count{};",
+        "worker": "count.fetch_add(1,std::memory_order_relaxed); ++x;",
+        "racing": "++x;"
+      },
+      {
+        "name": "OneSideLock",
+        "setup": "int x{}; std::mutex m;",
+        "worker": "std::lock_guard lock(m); ++x;",
+        "racing": "++x;"
+      },
+      {
+        "name": "Method",
+        "setup": "Pair p{};",
+        "worker": "p.Inc();",
+        "racing": "++p.x;"
+      },
+      {
+        "name": "PointerField",
+        "setup": "Pair p{}; auto *q=&p;",
+        "worker": "++q->x;",
+        "racing": "++p.x;"
+      },
+      {
+        "name": "Read",
+        "setup": "int x{};",
+        "worker": "++x;",
+        "racing": "int copy=x;"
+      },
+      {
+        "name": "Aggregate",
+        "setup": "Pair p{};",
+        "worker": "++p.x;",
+        "racing": "Pair copy=p;"
+      }
+    ]
+  },
+  "heldout": {
+    "prelude": "#include <array>\n#include <atomic>\n#include <cstddef>\n#include <map>\n#include <memory>\n#include <mutex>\n#include <string>\n#include <thread>\n#include <vector>\n\nvoid bump(int& value) { ++value; }\n\nvoid store_reading(double* slot, double reading) { *slot = reading; }\n\nint scaled(int value, int factor) { return value * factor; }\n\nstruct Invoice {\n  int subtotal = 100;\n  int total = 0;\n};\n\nvoid adjust(int& amount, int delta) { amount += delta; }\n\nvoid add_shipping(Invoice& invoice) { adjust(invoice.total, 15); }\n\nvoid finalize(Invoice& invoice) {\n  adjust(invoice.total, 100);\n  add_shipping(invoice);\n}\n\nclass Thermostat {\n public:\n  int target() const { return target_; }\n  int humidity() const { return humidity_; }\n  void set_target(int degrees) { target_ = degrees; }\n\n private:\n  int target_ = 20;\n  int humidity_ = 45;\n};\n\nclass Account {\n public:\n  void deposit(int amount) {\n    std::lock_guard<std::mutex> lock(mutex_);\n    balance_ += amount;\n  }\n  int balance() const {\n    std::lock_guard<std::mutex> lock(mutex_);\n    return balance_;\n  }\n  int estimate() const { return balance_; }\n\n private:\n  mutable std::mutex mutex_;\n  int balance_ = 0;\n};\n\nstruct Ledger {\n  std::mutex debit_mutex;\n  std::mutex credit_mutex;\n  long entries = 0;\n};\n\nstruct SampleWindow {\n  std::mutex mutex;\n  int sum = 0;\n  int count = 0;\n};\n\nvoid add_sample(SampleWindow& window, int sample) {\n  std::lock_guard<std::mutex> lock(window.mutex);\n  window.sum += sample;\n  ++window.count;\n}\n\nvoid clear_samples(SampleWindow& window) {\n  window.sum = 0;\n  window.count = 0;\n}\n\nstruct Endpoint {\n  int port = 80;\n  int timeout_ms = 500;\n};\n\nstruct ServerConfig {\n  Endpoint primary;\n  Endpoint fallback;\n  int retries = 3;\n};\n\nstruct Point {\n  int x = 0;\n  int y = 0;\n};\n\nstruct Player {\n  int score = 0;\n  int lives = 3;\n};\n\nint g_requests = 0;\nint g_errors = 0;\n\nvoid note_request() { ++g_requests; }\n\nvoid note_error() { ++g_errors; }\n\nint& next_ticket() {\n  static int ticket = 1;\n  return ticket;\n}\n\nstruct Session {\n  long last_seen = 0;\n  bool active = false;\n\n  void touch(long now) {\n    last_seen = now;\n    active = true;\n  }\n};\n\nstruct Job {\n  int progress = 0;\n  int priority = 1;\n};\n\nstruct CacheEntry {\n  int value = 0;\n  int generation = 0;\n};\n\nstruct Metrics {\n  std::atomic<int> hits{0};\n  int last_status = 0;\n};\n",
+    "cases": [
+      {
+        "name": "BumpByReference",
+        "setup": "int hits = 0;\nint misses = 0;",
+        "worker": "bump(hits);",
+        "racing": "bump(hits);",
+        "distinct": "bump(misses);"
+      },
+      {
+        "name": "StoreThroughPointer",
+        "setup": "double inlet = 0.0;\ndouble outlet = 0.0;",
+        "worker": "store_reading(&inlet, 21.5);",
+        "racing": "double seen = inlet;\n(void)seen;",
+        "distinct": "double seen = outlet;\n(void)seen;"
+      },
+      {
+        "name": "ValueArgumentRead",
+        "setup": "int level = 4;\nint ceiling = 10;",
+        "worker": "level = 6;",
+        "racing": "int doubled = scaled(level, 2);\n(void)doubled;",
+        "distinct": "int doubled = scaled(ceiling, 2);\n(void)doubled;"
+      },
+      {
+        "name": "NestedHelperCalls",
+        "setup": "Invoice march;\nInvoice april;",
+        "worker": "finalize(march);",
+        "racing": "add_shipping(march);",
+        "distinct": "add_shipping(april);"
+      },
+      {
+        "name": "GetterReturnsValue",
+        "setup": "Thermostat hallway;",
+        "worker": "hallway.set_target(23);",
+        "racing": "int target = hallway.target();\n(void)target;",
+        "distinct": "int humidity = hallway.humidity();\n(void)humidity;"
+      },
+      {
+        "name": "AccountUnlockedEstimate",
+        "setup": "Account savings;",
+        "worker": "savings.deposit(50);",
+        "racing": "int shown = savings.estimate();\n(void)shown;",
+        "distinct": "int shown = savings.balance();\n(void)shown;"
+      },
+      {
+        "name": "OneSidedLock",
+        "setup": "std::mutex pending_mutex;\nint pending = 0;",
+        "worker": "std::lock_guard<std::mutex> lock(pending_mutex);\npending = 3;",
+        "racing": "pending += 1;",
+        "distinct": "{\n  std::lock_guard<std::mutex> lock(pending_mutex);\n  pending += 1;\n}"
+      },
+      {
+        "name": "DifferentLocks",
+        "setup": "Ledger ledger;",
+        "worker": "std::lock_guard<std::mutex> lock(ledger.debit_mutex);\n++ledger.entries;",
+        "racing": "{\n  std::lock_guard<std::mutex> lock(ledger.credit_mutex);\n  ++ledger.entries;\n}",
+        "distinct": "{\n  std::lock_guard<std::mutex> lock(ledger.debit_mutex);\n  ++ledger.entries;\n}"
+      },
+      {
+        "name": "LockInsideHelper",
+        "setup": "SampleWindow window;",
+        "worker": "add_sample(window, 7);",
+        "racing": "clear_samples(window);",
+        "distinct": "add_sample(window, 9);"
+      },
+      {
+        "name": "NestedStructField",
+        "setup": "ServerConfig config;",
+        "worker": "config.primary.port = 8080;",
+        "racing": "int port = config.primary.port;\n(void)port;",
+        "distinct": "int port = config.fallback.port;\n(void)port;"
+      },
+      {
+        "name": "StructCopySource",
+        "setup": "Point cursor;\nPoint anchor;",
+        "worker": "cursor.y = 12;",
+        "racing": "Point snapshot = cursor;\n(void)snapshot;",
+        "distinct": "Point snapshot = anchor;\n(void)snapshot;"
+      },
+      {
+        "name": "ConstantArrayIndex",
+        "setup": "int lanes[4] = {0, 0, 0, 0};",
+        "worker": "lanes[2] = 1;",
+        "racing": "lanes[2] = 5;",
+        "distinct": "lanes[3] = 5;"
+      },
+      {
+        "name": "StdArrayElement",
+        "setup": "std::array<int, 3> totals{};",
+        "worker": "totals[0] += 10;",
+        "racing": "int first = totals[0];\n(void)first;",
+        "distinct": "int second = totals[1];\n(void)second;"
+      },
+      {
+        "name": "ReferenceToField",
+        "setup": "Player player;\nint& score = player.score;",
+        "worker": "score += 10;",
+        "racing": "player.score = 0;",
+        "distinct": "player.lives = 2;"
+      },
+      {
+        "name": "ReferenceToElement",
+        "setup": "std::array<long, 4> buckets{};\nlong& busiest = buckets[1];",
+        "worker": "busiest = 9;",
+        "racing": "buckets[1] += 1;",
+        "distinct": "buckets[2] += 1;"
+      },
+      {
+        "name": "GlobalRequestCount",
+        "setup": "g_requests = 0;",
+        "worker": "note_request();",
+        "racing": "int served = g_requests;\n(void)served;",
+        "distinct": "note_error();"
+      },
+      {
+        "name": "FunctionLocalStatic",
+        "setup": "next_ticket() = 100;",
+        "worker": "next_ticket() += 1;",
+        "racing": "int ticket = next_ticket();\n(void)ticket;"
+      },
+      {
+        "name": "MethodThroughPointer",
+        "setup": "Session alice;\nSession bob;\nSession* current = &alice;",
+        "worker": "current->touch(1200);",
+        "racing": "alice.last_seen = 0;",
+        "distinct": "bob.last_seen = 0;"
+      },
+      {
+        "name": "VectorFillAndSum",
+        "setup": "std::vector<int> readings(8, 1);\nstd::vector<int> baseline(8, 2);",
+        "worker": "for (std::size_t i = 0; i < readings.size(); ++i) {\n  readings[i] = static_cast<int>(i);\n}",
+        "racing": "int total = 0;\nfor (int reading : readings) {\n  total += reading;\n}\n(void)total;",
+        "distinct": "int total = 0;\nfor (int reading : baseline) {\n  total += reading;\n}\n(void)total;"
+      },
+      {
+        "name": "BranchOnLimit",
+        "setup": "const int limit = 20;\nint quota = 0;\nint warnings = 0;",
+        "worker": "if (limit > 10) {\n  quota = limit;\n} else {\n  quota = 10;\n}",
+        "racing": "if (quota < limit) {\n  ++warnings;\n}",
+        "distinct": "if (limit > 15) {\n  ++warnings;\n}"
+      },
+      {
+        "name": "UniquePtrPointee",
+        "setup": "auto job = std::make_unique<Job>();",
+        "worker": "job->progress = 50;",
+        "racing": "int progress = job->progress;\n(void)progress;",
+        "distinct": "job->priority = 4;"
+      },
+      {
+        "name": "SharedPtrAlias",
+        "setup": "auto entry = std::make_shared<CacheEntry>();\nstd::shared_ptr<CacheEntry> alias = entry;",
+        "worker": "alias->value = 42;",
+        "racing": "entry->value = 7;",
+        "distinct": "entry->generation = 1;"
+      },
+      {
+        "name": "AtomicBesidePlain",
+        "setup": "Metrics metrics;",
+        "worker": "metrics.hits.fetch_add(1, std::memory_order_relaxed);\nmetrics.last_status = 200;",
+        "racing": "metrics.last_status = 500;",
+        "distinct": "metrics.hits.fetch_add(1, std::memory_order_relaxed);"
+      },
+      {
+        "name": "MapInsertAndSize",
+        "setup": "std::map<std::string, int> stock;\nstock[\"nuts\"] = 12;",
+        "worker": "stock[\"bolts\"] = 40;",
+        "racing": "std::size_t kinds = stock.size();\n(void)kinds;"
+      }
+    ]
+  }
+}

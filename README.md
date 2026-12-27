@@ -61,13 +61,17 @@ with at least one write and no common known mutex. The supported subset
 includes straight-line `std::thread` and `std::jthread` workers, simple lambdas,
 visible function workers, local aliases, explicit joins, scoped jthread joins,
 `std::mutex` and common RAII guards. Atomic-only operations are excluded.
+Visible straight-line helpers and non-virtual member functions are followed with
+the caller's thread and held locks, and a finding inside one is reported at the
+outermost call. Fields and constant-index array elements are separate locations.
 
 Inspect `race_coverage` separately. A recognized launch gets `checked` or
 `unsupported` and a reason. An absent entry means no launch was recognized.
 Unresolved aliases between reference parameters, unmodeled destructors,
 dynamic local static initialization, unknown synchronization, mixed atomics
-and ordinary accesses, detached workers and conditional worker bodies can
-prevent a verdict. Race analysis does not
+and ordinary accesses, detached workers, branches and loops, recursive or
+virtual helpers, variable array indices, nested structs, containers and smart
+pointers can prevent a verdict. Race analysis does not
 cover general happens-before relationships, thread pools or cross-file calls.
 
 Both passes are bounded. A clean run can miss bugs, and infeasible paths can

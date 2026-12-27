@@ -41,6 +41,7 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace)
     {
       if (other->object_ != access.object_ && (other->reference_ || access.reference_) &&
           (!other->field_ || !access.field_ || other->field_ == access.field_) &&
+          (!other->index_ || !access.index_ || other->index_ == access.index_) &&
           (other->write_ || access.write_) && Concurrent(p_trace, *other, access) &&
           std::ranges::none_of(other->locks_,
                                [&](int p_id) { return access.locks_.contains(p_id); }))
@@ -68,13 +69,21 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace)
       {
         continue;
       }
-      Finding finding{access.at_,
+      Finding finding{access.call_.line_ ? access.call_ : access.at_,
                       10,
                       std::format("possible data race on '{}' during {}", access.name_,
                                   access.write_ ? "write" : "read"),
                       {}};
       finding.notes_.push_back(
           {other->at_, other->write_ ? "conflicting write here" : "conflicting read here"});
+      if (access.call_.line_)
+      {
+        finding.notes_.push_back({access.at_, access.write_ ? "write here" : "read here"});
+      }
+      if (other->call_.line_)
+      {
+        finding.notes_.push_back({other->call_, "conflicting access reached from here"});
+      }
       for (const int id : {other->worker_, access.worker_})
       {
         if (id)

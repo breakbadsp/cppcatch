@@ -24,6 +24,8 @@ if(CPPCATCH_FRONTEND)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
     add_test(NAME integration COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/check.py $<TARGET_FILE:cppcatch> ${CMAKE_CXX_COMPILER})
     add_test(NAME benchmark COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/check.py $<TARGET_FILE:cppcatch>)
+    add_test(NAME race_pairs COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/race_pairs.py
+      --attempts 0 --binary $<TARGET_FILE:cppcatch> --output ${CMAKE_CURRENT_BINARY_DIR}/race-pairs-static.json)
   endif()
 endif()
 if(BUILD_TESTING)
