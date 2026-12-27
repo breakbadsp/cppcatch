@@ -847,3 +847,183 @@ int ReadReplacedPointer()
   delete[] t;
   return value;
 } // ok
+
+// A plain aggregate copy preserves the pointee even after the source slot changes.
+int *ReleasedEntry()
+{
+  Entry entry{new int(3)};
+  const Entry copy = entry;
+  delete entry.ptr;
+  entry.ptr = nullptr;
+  return copy.ptr;
+} // CC002
+void DeleteReturnedAlias()
+{
+  auto *alias = ReleasedEntry();
+  const auto copy = alias;
+  delete alias;
+  delete copy;
+} // CC003
+void ReplaceReturnedAlias()
+{
+  auto *alias = ReleasedEntry();
+  alias = new int(4);
+  delete alias;
+} // ok
+int ReadReturnedField()
+{
+  Entry result{ReleasedEntry()};
+  return *result.ptr;
+} // CC001
+int ReadLiveField()
+{
+  Entry entry{new int(3)};
+  Entry result{entry};
+  const int value = *result.ptr;
+  delete entry.ptr;
+  return value;
+} // ok
+
+// Distinct paths must keep the release correlated with the caller's guard.
+int *MaybeRelease(bool p_release)
+{
+  auto *values = new int[2]{};
+  if (p_release)
+  {
+    delete[] values;
+  }
+  return values;
+} // CC002
+void DeleteTwice(bool p_release)
+{
+  auto *values = MaybeRelease(p_release);
+  delete[] values;
+} // CC003
+void DeleteOnce(bool p_release)
+{
+  auto *values = MaybeRelease(p_release);
+  if (!p_release)
+  {
+    delete[] values;
+  }
+} // ok
+void IgnoreReleasedResult()
+{
+  ReleasedEntry();
+} // ok
+void ReplaceExternally(int *&);
+int *UnknownResult()
+{
+  auto *value = new int(1);
+  delete value;
+  ReplaceExternally(value);
+  return value;
+} // partial:opaque call
+void UnknownReturn()
+{
+  delete UnknownResult();
+} // partial:opaque call
+
+// Neither an inactive pointer read nor a legal active read has union lifetime tracking yet.
+union PointerChoice
+{
+  int *first;
+  int *second;
+};
+void ReadInactivePointer()
+{
+  PointerChoice choice;
+  choice.first = new int(3);
+  delete choice.second;
+} // skipped:unsupported field layout
+void ReadActivePointer()
+{
+  PointerChoice choice;
+  choice.first = new int(3);
+  delete choice.first;
+} // skipped:unsupported field layout
+
+// Visible output parameters update the selected slot without reviving its other aliases.
+void ResetPointer(int *&p_value)
+{
+  p_value = new int(7);
+} // ok
+void ResetThroughAddress()
+{
+  auto *value = ReleasedEntry();
+  auto **address = &value;
+  ResetPointer(*address);
+  delete value;
+} // ok
+void ResetWithOldAlias()
+{
+  auto *value = ReleasedEntry();
+  const auto old = value;
+  ResetPointer(value);
+  delete value;
+  delete old;
+} // CC003
+void ResetSelected(bool p_first)
+{
+  auto *a = ReleasedEntry();
+  auto *b = ReleasedEntry();
+  ResetPointer(p_first ? a : b);
+  if (p_first)
+  {
+    delete a;
+  }
+  else
+  {
+    delete b;
+  }
+} // ok
+void ResetOther(bool p_first)
+{
+  auto *a = ReleasedEntry();
+  auto *b = ReleasedEntry();
+  ResetPointer(p_first ? a : b);
+  delete (p_first ? b : a);
+} // CC003
+
+// A nested helper can forward a dangling borrow after an owner's cleanup.
+int *ExpiredOwner()
+{
+  auto owner = std::make_unique<int>(4);
+  return owner.get();
+} // CC002
+int *ForwardExpired()
+{
+  return ExpiredOwner();
+} // CC002
+int ReadForwarded()
+{
+  return *ForwardExpired();
+} // CC001
+int *TransferOwner()
+{
+  auto owner = std::make_unique<int>(4);
+  return owner.release();
+} // ok
+int *ForwardLive()
+{
+  return TransferOwner();
+} // ok
+int ReadForwardedLive()
+{
+  auto *value = ForwardLive();
+  const int result = *value;
+  delete value;
+  return result;
+} // ok
+
+// Only the slot exposed through the callback can be rebound. Its old alias is still stale.
+void CallbackAlias(void (*p_callback)(int *&))
+{
+  auto *value = ReleasedEntry();
+  const auto old = value;
+  auto **address = &value;
+  int *&slot = *address;
+  p_callback(slot);
+  delete value;
+  *old = 4;
+} // partial:opaque call+CC001

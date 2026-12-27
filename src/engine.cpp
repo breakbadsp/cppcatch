@@ -14,6 +14,11 @@ constexpr int kSteps = 30000;
 constexpr int kStates = 128;
 constexpr int kVisits = 128;
 constexpr int kDepth = 4;
+enum class PathAction
+{
+  Stop = 0,
+  Continue
+};
 struct Value
 {
   int target_{};
@@ -122,7 +127,7 @@ private:
   void Execute(State &p_state, const Instruction &p_op);
   void Exit(State &p_state, const Instruction &p_op, Value p_result);
   void ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
-                 int p_target);
+                 int p_target, PathAction p_action = PathAction::Stop);
   void Allocate(State &p_state, const Instruction &p_op, int p_out, Value p_old);
   void Free(State &p_state, Value p_value, Family p_family, const Location &p_at);
   void Drop(State &p_state, int p_slot, const Location &p_at);
@@ -133,12 +138,12 @@ private:
 };
 
 void Engine::ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
-                       int p_target)
+                       int p_target, PathAction p_action)
 {
   auto notes = p_state.memory_[p_target].history_;
   notes.insert(notes.end(), p_state.guards_.begin(), p_state.guards_.end());
   report_.findings_.push_back({p_at, p_rule, p_text, std::move(notes)});
-  if (p_rule != 6)
+  if (p_action == PathAction::Stop)
   {
     p_state.stop_ = true;
   }
@@ -509,11 +514,19 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
   if (p_result.target_ &&
       (fn.result_ == Kind::Borrow || fn.result_ == Kind::Raw || fn.result_ == Kind::Reference))
   {
-    const auto &block = p_state.memory_[p_result.target_];
+    auto &block = p_state.memory_[p_result.target_];
     if (block.ended_ && !block.unknown_)
     {
-      ReportBug(p_state, p_op.at_, 2, "returned borrow outlives its target", p_result.target_);
-      return;
+      // On targets that copy invalid pointer values, the caller can still release or use
+      // this exact allocation. A dangling reference or view has no such raw return contract.
+      const bool propagate = fn.result_ == Kind::Raw && block.freed_ && !p_state.frames_.empty();
+      ReportBug(p_state, p_op.at_, 2, "returned borrow outlives its target", p_result.target_,
+                propagate ? PathAction::Continue : PathAction::Stop);
+      if (!propagate)
+      {
+        return;
+      }
+      Remember(block, p_op.at_, "released address returned here");
     }
   }
   if (fn.result_ == Kind::Plain && p_result.target_)
@@ -544,7 +557,8 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     }
     if (!p_state.unnamed_enum_)
     {
-      ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i));
+      ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i),
+                PathAction::Continue);
     }
   }
 }
@@ -1053,6 +1067,15 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Opaque:
     Gap(p_op.op_ == Op::Call && program_->contains(p_op.number_) ? "call depth limit"
                                                                  : "opaque call");
+    // A retained reference may replace the pointer now or on a later call. Other
+    // copies of the old pointer still identify the original allocation.
+    for (const auto arg : p_op.mutable_pointers_)
+    {
+      if (arg)
+      {
+        p_state.exposed_.insert(frame.slots_[arg]);
+      }
+    }
     for (const auto slot : p_state.exposed_)
     {
       Escape(p_state, slots[slot], true);

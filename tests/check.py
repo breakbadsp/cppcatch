@@ -68,6 +68,51 @@ def check_cli(directory):
     assert json.loads(invalid.stdout)["parse_error"] and "error:" in invalid.stderr
 
 
+def check_return_trace(directory):
+    source = directory / "returned.cpp"
+    source.write_text("""int *Dispose(int *p)
+{
+  delete p;
+  return p;
+}
+void Caller()
+{
+  int *alias = Dispose(new int(1));
+  delete alias;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    assert [f["status"] for f in report["functions"]] == ["complete", "complete"], report
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [(4, "CC002"), (9, "CC003")], report
+    assert [(line(n), n["message"]) for n in report["findings"][1]["notes"]] == [
+        (8, "storage acquired here"), (3, "storage released here"),
+        (4, "released address returned here")], report
+
+
+def check_retained_slot(directory):
+    source = directory / "retained.cpp"
+    source.write_text("""void Register(int *&);
+void Refresh();
+void Caller()
+{
+  int *value = nullptr;
+  Register(value);
+  value = new int(1);
+  int *alias = value;
+  delete value;
+  Refresh();
+  delete value;
+  delete alias;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    caller, = report["functions"]
+    assert caller["status"] == "partial" and caller["reasons"] == ["opaque call"], report
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [(12, "CC003")], report
+
+
 def check_cleanup(directory):
     source = directory / "order.cpp"
     source.write_text("""#include <cstdio>
@@ -101,4 +146,6 @@ check_suite(fixtures)
 check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
     check_cli(Path(temp))
+    check_return_trace(Path(temp))
+    check_retained_slot(Path(temp))
     check_cleanup(Path(temp))

@@ -9,8 +9,10 @@ curl -fL https://samate.nist.gov/SARD/downloads/test-suites/2017-10-01-juliet-te
 python3 benchmarks/run.py --suite bounds races --gate --output build/concurrency.json
 python3 benchmarks/run.py --suite extensions --gate --output build/extensions.json
 python3 benchmarks/run.py --suite fixtures juliet --output build/baseline.json
+python3 benchmarks/run.py --suite juliet-wide --output build/wide-base.json
 # After rebuilding the analyzer
 python3 benchmarks/run.py --suite fixtures juliet --baseline build/baseline.json --output build/current.json
+python3 benchmarks/run.py --suite juliet-wide --baseline build/wide-base.json --output build/wide.json
 python3 benchmarks/run.py --suite projects history --root ~/src --output build/projects.json
 python3 benchmarks/run.py --suite database --database build --output build/self.json
 python3 benchmarks/run.py --suite compatibility --root ~/src --output build/compatibility.json
@@ -25,6 +27,14 @@ python3 benchmarks/run.py --suite compatibility --root ~/src --output build/comp
   415, 416, 590 and 762. Score each bad function and its good controls for
   the intended rule. Keep other findings as incidental or unlabelled. This
   subset measures simple flows. It cannot estimate precision on production code.
+* `juliet-wide` includes those 165 units and adds variants 31, 32, 34 and 42
+  for the same CWEs plus variant 01 for CWE-121, 122, 124, 126 and 127
+  (CC009). Its 792 positives and 1,311 controls include 151 variant 34 units
+  that store through one union pointer member and read another. Keep those
+  labels in the totals for comparability. The C++ [common initial sequence
+  exception](https://eel.is/c++draft/class.mem.general) applies to struct
+  members and cannot justify those reads. Inspect `units` by filename suffix
+  and count incomplete controls separately, including the variant 34 controls.
 * `projects` uses four source files in local Triangulator and SP checkouts.
   `database` analyzes each distinct source in a compile database. These have
   no truth labels. `compatibility` checks Modern Exchange separately so an
