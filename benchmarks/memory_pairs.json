@@ -1,0 +1,367 @@
+{
+  "heldout": {
+    "prelude": "#include <algorithm>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <cwchar>\n#include <functional>\n#include <map>\n#include <memory>\n#include <new>\n#include <string>\n#include <string_view>\n#include <utility>\n#include <vector>\n\nvolatile int g_sink = 0;\n\nconst int g_monthDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};\n\nstruct Node {\n  int value;\n  Node* next;\n};\n\nstruct Session {\n  int id;\n  char user[16];\n};\n\nstruct Packet {\n  char* data;\n  std::size_t len;\n};\n\nstruct Frame {\n  int kind;\n  char* payload;\n  char name[16];\n};\n\nclass Buffer {\n public:\n  explicit Buffer(std::size_t size) : m_data(new char[size]()), m_size(size) {}\n  ~Buffer() { delete[] m_data; }\n  Buffer(const Buffer&) = delete;\n  Buffer& operator=(const Buffer&) = delete;\n  char* Data() { return m_data; }\n  std::size_t Size() const { return m_size; }\n  char* Detach() {\n    char* data = m_data;\n    m_data = nullptr;\n    m_size = 0;\n    return data;\n  }\n\n private:\n  char* m_data;\n  std::size_t m_size;\n};\n\nstruct Cells {\n  int* items;\n  int count;\n  ~Cells() { delete[] items; }\n};\n\nchar* DupText(const char* text) {\n  const std::size_t size = std::strlen(text) + 1;\n  char* copy = static_cast<char*>(std::malloc(size));\n  if (copy == nullptr) {\n    std::abort();\n  }\n  std::memcpy(copy, text, size);\n  return copy;\n}\n\nvoid InitPacket(Packet* packet, std::size_t len) {\n  packet->data = static_cast<char*>(std::calloc(len, 1));\n  packet->len = len;\n  if (packet->data == nullptr) {\n    std::abort();\n  }\n}\n\nvoid ClearPacket(Packet* packet) {\n  std::free(packet->data);\n  packet->data = nullptr;\n  packet->len = 0;\n}\n\nbool OpenSession(int id, Session** out) {\n  if (id < 0) {\n    return false;\n  }\n  *out = new Session{id, \"guest\"};\n  return true;\n}\n\nNode* PushFront(Node* head, int value) { return new Node{value, head}; }\n\nvoid FillRange(int* first, int count, int value) {\n  for (int i = 0; i < count; ++i) {\n    first[i] = value;\n  }\n}\n",
+    "cases": [
+      {
+        "name": "ExpiredSessionRead",
+        "rule": "CC001",
+        "bad": "Session* session = new Session{7, \"root\"};\nvolatile int expired = 1;\nconst bool drop = expired != 0;\nif (drop) {\n  delete session;\n}\ng_sink = session->id;\nif (!drop) {\n  delete session;\n}",
+        "good": "Session* session = new Session{7, \"root\"};\nvolatile int expired = 1;\nconst bool drop = expired != 0;\nif (drop) {\n  delete session;\n  session = nullptr;\n}\nif (session != nullptr) {\n  g_sink = session->id;\n  delete session;\n}"
+      },
+      {
+        "name": "ListTeardownStep",
+        "rule": "CC001",
+        "bad": "Node* head = nullptr;\nfor (int i = 0; i < 3; ++i) {\n  head = PushFront(head, i);\n}\nfor (Node* node = head; node != nullptr; node = node->next) {\n  delete node;\n}",
+        "good": "Node* head = nullptr;\nfor (int i = 0; i < 3; ++i) {\n  head = PushFront(head, i);\n}\nfor (Node *node = head, *next = nullptr; node != nullptr; node = next) {\n  next = node->next;\n  delete node;\n}"
+      },
+      {
+        "name": "BorrowAcrossReset",
+        "rule": "CC001",
+        "bad": "auto current = std::make_unique<Session>(Session{1, \"ann\"});\nconst Session* view = current.get();\ncurrent.reset(new Session{2, \"bob\"});\nstd::printf(\"%s\\n\", view->user);",
+        "good": "auto current = std::make_unique<Session>(Session{1, \"ann\"});\nconst Session* view = current.get();\ncurrent.reset(new Session{2, \"bob\"});\nview = current.get();\nstd::printf(\"%s\\n\", view->user);"
+      },
+      {
+        "name": "ViewOfJoinedText",
+        "rule": "CC001",
+        "bad": "const std::string folder = \"/srv/data/incoming/reports\";\nstd::string_view path = folder + \"/2026/december.csv\";\ng_sink = path.front();",
+        "good": "const std::string folder = \"/srv/data/incoming/reports\";\nconst std::string& joined = folder + \"/2026/december.csv\";\nstd::string_view path = joined;\ng_sink = path.front();"
+      },
+      {
+        "name": "ElementPointerAcrossAppend",
+        "rule": "CC001",
+        "bad": "std::vector<int> prices{10, 20, 30};\nint* first = &prices[0];\nprices.push_back(40);\n*first += 5;\ng_sink = prices[0];",
+        "good": "std::vector<int> prices{10, 20, 30};\nprices.reserve(4);\nint* first = &prices[0];\nprices.push_back(40);\n*first += 5;\ng_sink = prices[0];"
+      },
+      {
+        "name": "CursorAcrossRealloc",
+        "rule": "CC001",
+        "bad": "char* text = static_cast<char*>(std::malloc(8));\nif (text == nullptr) return;\nstd::strcpy(text, \"abc\");\nchar* cursor = text + std::strlen(text);\nchar* grown = static_cast<char*>(std::realloc(text, 4096));\nif (grown == nullptr) {\n  std::free(text);\n  return;\n}\n*cursor++ = 'd';\ngrown[4] = '\\0';\nstd::puts(grown);\nstd::free(grown);",
+        "good": "char* text = static_cast<char*>(std::malloc(8));\nif (text == nullptr) return;\nstd::strcpy(text, \"abc\");\nchar* cursor = text + std::strlen(text);\nconst std::ptrdiff_t used = cursor - text;\nchar* grown = static_cast<char*>(std::realloc(text, 4096));\nif (grown == nullptr) {\n  std::free(text);\n  return;\n}\ncursor = grown + used;\n*cursor++ = 'd';\ngrown[4] = '\\0';\nstd::puts(grown);\nstd::free(grown);"
+      },
+      {
+        "name": "BestScoreAddress",
+        "rule": "CC001",
+        "bad": "const int raw[4] = {3, 14, 9, 11};\nconst int* best = nullptr;\nfor (int i = 0; i < 4; ++i) {\n  int scaled = raw[i] * 2;\n  if (best == nullptr || i == 1) {\n    best = &scaled;\n  }\n}\ng_sink = *best;",
+        "good": "const int raw[4] = {3, 14, 9, 11};\nconst int* best = nullptr;\nfor (int i = 0; i < 4; ++i) {\n  const int& scaled = raw[i];\n  if (best == nullptr || i == 1) {\n    best = &scaled;\n  }\n}\ng_sink = *best;"
+      },
+      {
+        "name": "FormattedIdFromLambda",
+        "rule": "CC001",
+        "bad": "auto formatId = [](int id) -> const char* {\n  char text[24];\n  std::snprintf(text, sizeof(text), \"user-%04d\", id);\n  const char* result = text;\n  return result;\n};\nconst char* label = formatId(42);\ng_sink = label[0];",
+        "good": "auto formatId = [](int id) -> const char* {\n  static char text[24];\n  std::snprintf(text, sizeof(text), \"user-%04d\", id);\n  const char* result = text;\n  return result;\n};\nconst char* label = formatId(42);\ng_sink = label[0];"
+      },
+      {
+        "name": "DeferredCallbackCapture",
+        "rule": "CC001",
+        "bad": "std::function<int(int)> scale;\n{\n  int factor = 3;\n  scale = [&factor](int x) { return x * factor; };\n}\ng_sink = scale(14);",
+        "good": "std::function<int(int)> scale;\n{\n  int factor = 3;\n  scale = [factor](int x) { return x * factor; };\n}\ng_sink = scale(14);"
+      },
+      {
+        "name": "RegistryEntryAfterErase",
+        "rule": "CC001",
+        "bad": "std::map<int, Session> registry;\nregistry[1] = Session{1, \"eve\"};\nregistry[2] = Session{2, \"mallory\"};\nSession& kept = registry[1];\nregistry.erase(1);\nstd::printf(\"%d\\n\", kept.id);",
+        "good": "std::map<int, Session> registry;\nregistry[1] = Session{1, \"eve\"};\nregistry[2] = Session{2, \"mallory\"};\nSession& kept = registry[1];\nregistry.erase(2);\nstd::printf(\"%d\\n\", kept.id);"
+      },
+      {
+        "name": "TextOutlivesBuffer",
+        "rule": "CC001",
+        "bad": "const char* message = nullptr;\n{\n  Buffer scratch(32);\n  std::snprintf(scratch.Data(), scratch.Size(), \"%s\", \"disk almost full\");\n  message = scratch.Data();\n}\nstd::puts(message);",
+        "good": "const char* message = nullptr;\n{\n  Buffer scratch(32);\n  std::snprintf(scratch.Data(), scratch.Size(), \"%s\", \"disk almost full\");\n  message = scratch.Detach();\n}\nstd::puts(message);\ndelete[] message;"
+      },
+      {
+        "name": "SharedOwnerDropped",
+        "rule": "CC001",
+        "bad": "std::shared_ptr<Session> owner(new Session{12, \"carol\"});\nSession* raw = owner.get();\nstd::weak_ptr<Session> observer = owner;\nowner.reset();\nraw->id = 13;\ng_sink = observer.expired() ? 0 : 1;",
+        "good": "std::shared_ptr<Session> owner(new Session{12, \"carol\"});\nSession* raw = owner.get();\nstd::shared_ptr<Session> observer = owner;\nowner.reset();\nraw->id = 13;\ng_sink = observer->id;"
+      },
+      {
+        "name": "PacketHeadAfterClear",
+        "rule": "CC001",
+        "bad": "Packet packet;\nInitPacket(&packet, 32);\nchar* head = packet.data;\nstd::memcpy(head, \"PING\", 4);\nClearPacket(&packet);\nif (head[0] == 'P') {\n  g_sink = 1;\n}",
+        "good": "Packet packet;\nInitPacket(&packet, 32);\nchar* head = packet.data;\nstd::memcpy(head, \"PING\", 4);\nClearPacket(&packet);\nInitPacket(&packet, 8);\nhead = packet.data;\nif (head[0] == '\\0') {\n  g_sink = 1;\n}\nClearPacket(&packet);"
+      },
+      {
+        "name": "ArenaSlotReuse",
+        "rule": "CC001",
+        "bad": "void* arena = ::operator new(sizeof(Session) * 2);\nSession* slot = new (arena) Session{5, \"dave\"};\nslot->~Session();\n::operator delete(arena);\ng_sink = slot->id;",
+        "good": "void* arena = ::operator new(sizeof(Session) * 2);\nSession* slot = new (arena) Session{5, \"dave\"};\nslot->~Session();\nslot = new (arena) Session{6, \"erin\"};\ng_sink = slot->id;\nslot->~Session();\n::operator delete(arena);"
+      },
+      {
+        "name": "FailurePathThenCleanup",
+        "rule": "CC003",
+        "bad": "char* line = DupText(\"GET /index.html\");\nvolatile int status = -1;\nif (status < 0) {\n  std::puts(\"request failed\");\n  std::free(line);\n}\nstd::free(line);",
+        "good": "char* line = DupText(\"GET /index.html\");\nvolatile int status = -1;\nif (status < 0) {\n  std::puts(\"request failed\");\n  std::free(line);\n  line = nullptr;\n}\nstd::free(line);"
+      },
+      {
+        "name": "CellsCopiedByValue",
+        "rule": "CC003",
+        "bad": "Cells original{new int[4]{1, 2, 3, 4}, 4};\nCells snapshot = original;\ng_sink = snapshot.items[2];",
+        "good": "Cells original{new int[4]{1, 2, 3, 4}, 4};\nCells snapshot = original;\nsnapshot.items = new int[4];\nstd::copy(original.items, original.items + original.count, snapshot.items);\ng_sink = snapshot.items[2];"
+      },
+      {
+        "name": "TwoOwnersOneSession",
+        "rule": "CC003",
+        "bad": "Session* raw = new Session{3, \"frank\"};\nstd::unique_ptr<Session> primary(raw);\nstd::unique_ptr<Session> backup(primary.get());\ng_sink = backup->id;",
+        "good": "Session* raw = new Session{3, \"frank\"};\nstd::unique_ptr<Session> primary(raw);\nstd::unique_ptr<Session> backup(primary.release());\ng_sink = backup->id;"
+      },
+      {
+        "name": "RepeatedNodeInVector",
+        "rule": "CC003",
+        "bad": "std::vector<Node*> nodes;\nfor (int i = 0; i < 3; ++i) {\n  nodes.push_back(new Node{i, nullptr});\n}\nnodes.push_back(nodes.front());\nfor (Node* node : nodes) {\n  delete node;\n}",
+        "good": "std::vector<Node*> nodes;\nfor (int i = 0; i < 3; ++i) {\n  nodes.push_back(new Node{i, nullptr});\n}\nnodes.push_back(new Node(*nodes.front()));\nfor (Node* node : nodes) {\n  delete node;\n}"
+      },
+      {
+        "name": "ManualDeleteOfOwned",
+        "rule": "CC003",
+        "bad": "auto owner = std::make_unique<int[]>(6);\nint* counts = owner.get();\ncounts[0] = rand() % 10;\nif (counts[0] >= 0) {\n  delete[] counts;\n}",
+        "good": "auto owner = std::make_unique<int[]>(6);\nint* counts = owner.get();\ncounts[0] = rand() % 10;\nif (counts[0] >= 0) {\n  owner.release();\n  delete[] counts;\n}"
+      },
+      {
+        "name": "PacketClosedTwice",
+        "rule": "CC003",
+        "bad": "Packet packet;\nInitPacket(&packet, 24);\nPacket alias = packet;\nstd::memset(packet.data, 'z', packet.len);\nClearPacket(&packet);\nClearPacket(&alias);",
+        "good": "Packet packet;\nInitPacket(&packet, 24);\nPacket& alias = packet;\nstd::memset(packet.data, 'z', packet.len);\nClearPacket(&packet);\nClearPacket(&alias);"
+      },
+      {
+        "name": "OldBlockAfterRealloc",
+        "rule": "CC003",
+        "bad": "int* small = static_cast<int*>(std::malloc(4 * sizeof(int)));\nif (small == nullptr) return;\nint* large = static_cast<int*>(std::realloc(small, 64 * sizeof(int)));\nif (large != nullptr) {\n  large[63] = 1;\n  std::free(large);\n}\nstd::free(small);",
+        "good": "int* small = static_cast<int*>(std::malloc(4 * sizeof(int)));\nif (small == nullptr) return;\nint* large = static_cast<int*>(std::realloc(small, 64 * sizeof(int)));\nif (large != nullptr) {\n  large[63] = 1;\n  std::free(large);\n  return;\n}\nstd::free(small);"
+      },
+      {
+        "name": "SkipLeadingBlanks",
+        "rule": "CC004",
+        "bad": "char* text = DupText(\"   indented\");\nwhile (*text == ' ') {\n  ++text;\n}\nstd::puts(text);\nstd::free(text);",
+        "good": "char* text = DupText(\"   indented\");\nchar* const block = text;\nwhile (*text == ' ') {\n  ++text;\n}\nstd::puts(text);\nstd::free(block);"
+      },
+      {
+        "name": "InlineStorageFallback",
+        "rule": "CC004",
+        "bad": "char local[32];\nchar* target = local;\nconst char* source = \"short key\";\nconst std::size_t need = std::strlen(source) + 1;\nif (need > sizeof(local)) {\n  target = static_cast<char*>(std::malloc(need));\n  if (target == nullptr) return;\n}\nstd::memcpy(target, source, need);\nstd::puts(target);\nstd::free(target);",
+        "good": "char local[32];\nchar* target = local;\nconst char* source = \"short key\";\nconst std::size_t need = std::strlen(source) + 1;\nif (need > sizeof(local)) {\n  target = static_cast<char*>(std::malloc(need));\n  if (target == nullptr) return;\n}\nstd::memcpy(target, source, need);\nstd::puts(target);\nif (target != local) {\n  std::free(target);\n}"
+      },
+      {
+        "name": "SmartPointerToStatic",
+        "rule": "CC004",
+        "bad": "static Session defaults{0, \"nobody\"};\nstd::shared_ptr<Session> active(&defaults);\ng_sink = active->id;\nactive.reset();",
+        "good": "static Session defaults{0, \"nobody\"};\nstd::shared_ptr<Session> active(&defaults, [](Session*) {});\ng_sink = active->id;\nactive.reset();"
+      },
+      {
+        "name": "InPlaceSessionEnd",
+        "rule": "CC004",
+        "bad": "alignas(Session) unsigned char storage[sizeof(Session)];\nSession* session = new (storage) Session{21, \"grace\"};\ng_sink = session->id;\ndelete session;",
+        "good": "alignas(Session) unsigned char storage[sizeof(Session)];\nSession* session = new (storage) Session{21, \"grace\"};\ng_sink = session->id;\nsession->~Session();"
+      },
+      {
+        "name": "WriteCursorReleased",
+        "rule": "CC004",
+        "bad": "int* row = new int[8];\nfor (int i = 0; i < 8; ++i) {\n  *row++ = i * i;\n}\ng_sink = row[-1];\ndelete[] row;",
+        "good": "int* row = new int[8];\nfor (int i = 0; i < 8; ++i) {\n  *row++ = i * i;\n}\ng_sink = row[-1];\nrow -= 8;\ndelete[] row;"
+      },
+      {
+        "name": "TrailingPayloadFreed",
+        "rule": "CC004",
+        "bad": "Frame* frame = static_cast<Frame*>(std::calloc(1, sizeof(Frame) + 16));\nif (frame == nullptr) return;\nframe->kind = 2;\nframe->payload = reinterpret_cast<char*>(frame + 1);\nstd::memset(frame->payload, 0, 16);\nstd::free(frame->payload);\nstd::free(frame);",
+        "good": "Frame* frame = static_cast<Frame*>(std::calloc(1, sizeof(Frame)));\nif (frame == nullptr) return;\nframe->kind = 2;\nframe->payload = static_cast<char*>(std::malloc(16));\nif (frame->payload != nullptr) std::memset(frame->payload, 0, 16);\nstd::free(frame->payload);\nstd::free(frame);"
+      },
+      {
+        "name": "CounterBrackets",
+        "rule": "CC005",
+        "bad": "int* counter = new int[12];\n*counter = 1;\ng_sink = *counter;\ndelete counter;",
+        "good": "int* counter = new int(12);\n*counter = 1;\ng_sink = *counter;\ndelete counter;"
+      },
+      {
+        "name": "DuplicatedNameDelete",
+        "rule": "CC005",
+        "bad": "const char* source = \"printer-3\";\nchar* name = strdup(source);\nif (name == nullptr) return;\nname[0] = 'P';\nstd::puts(name);\ndelete[] name;",
+        "good": "const char* source = \"printer-3\";\nchar* name = new char[std::strlen(source) + 1];\nstd::strcpy(name, source);\nname[0] = 'P';\nstd::puts(name);\ndelete[] name;"
+      },
+      {
+        "name": "OwnedSampleArray",
+        "rule": "CC005",
+        "bad": "std::unique_ptr<double> samples(new double[16]());\nsamples.get()[3] = 0.5;\ng_sink = static_cast<int>(samples.get()[3] * 4);",
+        "good": "std::unique_ptr<double[]> samples(new double[16]());\nsamples.get()[3] = 0.5;\ng_sink = static_cast<int>(samples.get()[3] * 4);"
+      },
+      {
+        "name": "CallocInSmartPointer",
+        "rule": "CC005",
+        "bad": "auto* raw = static_cast<Session*>(std::calloc(1, sizeof(Session)));\nif (raw == nullptr) return;\nstd::unique_ptr<Session> session(raw);\nsession->id = 8;\ng_sink = session->id;",
+        "good": "auto* raw = static_cast<Session*>(std::calloc(1, sizeof(Session)));\nif (raw == nullptr) return;\nstd::unique_ptr<Session, void (*)(void*)> session(raw, std::free);\nsession->id = 8;\ng_sink = session->id;"
+      },
+      {
+        "name": "PacketFromNewArray",
+        "rule": "CC005",
+        "bad": "Packet packet{new char[20], 20};\nstd::memset(packet.data, 0, packet.len);\npacket.data[0] = 'H';\ng_sink = packet.data[0];\nClearPacket(&packet);",
+        "good": "Packet packet{static_cast<char*>(std::malloc(20)), 20};\nif (packet.data == nullptr) return;\nstd::memset(packet.data, 0, packet.len);\npacket.data[0] = 'H';\ng_sink = packet.data[0];\nClearPacket(&packet);"
+      },
+      {
+        "name": "GrowByRealloc",
+        "rule": "CC005",
+        "bad": "int capacity = 4;\nint* items = new int[capacity]();\nfor (int i = 0; i < 6; ++i) {\n  if (i == capacity) {\n    capacity *= 2;\n    int* bigger = static_cast<int*>(std::realloc(items, capacity * sizeof(int)));\n    if (bigger == nullptr) break;\n    items = bigger;\n  }\n  items[i] = i;\n}\nstd::free(items);",
+        "good": "int capacity = 4;\nint* items = static_cast<int*>(std::calloc(capacity, sizeof(int)));\nif (items == nullptr) return;\nfor (int i = 0; i < 6; ++i) {\n  if (i == capacity) {\n    capacity *= 2;\n    int* bigger = static_cast<int*>(std::realloc(items, capacity * sizeof(int)));\n    if (bigger == nullptr) break;\n    items = bigger;\n  }\n  items[i] = i;\n}\nstd::free(items);"
+      },
+      {
+        "name": "MissingSeparatorReturn",
+        "rule": "CC006",
+        "bad": "char* setting = DupText(\"timeout 30\");\nchar* equals = std::strchr(setting, '=');\nif (equals == nullptr) {\n  std::puts(\"malformed setting\");\n  return;\n}\n*equals = '\\0';\nstd::puts(setting);\nstd::free(setting);",
+        "good": "std::unique_ptr<char, void (*)(void*)> guard(DupText(\"timeout 30\"), std::free);\nchar* setting = guard.get();\nchar* equals = std::strchr(setting, '=');\nif (equals == nullptr) {\n  std::puts(\"malformed setting\");\n  return;\n}\n*equals = '\\0';\nstd::puts(setting);"
+      },
+      {
+        "name": "MessagePerAttempt",
+        "rule": "CC006",
+        "bad": "char* message = nullptr;\nfor (int attempt = 0; attempt < 3; ++attempt) {\n  message = static_cast<char*>(std::malloc(32));\n  if (message == nullptr) return;\n  std::snprintf(message, 32, \"attempt %d\", attempt);\n}\nstd::puts(message);\nstd::free(message);",
+        "good": "char* message = nullptr;\nfor (int attempt = 0; attempt < 3; ++attempt) {\n  std::free(message);\n  message = static_cast<char*>(std::malloc(32));\n  if (message == nullptr) return;\n  std::snprintf(message, 32, \"attempt %d\", attempt);\n}\nstd::puts(message);\nstd::free(message);"
+      },
+      {
+        "name": "OwnerLetGo",
+        "rule": "CC006",
+        "bad": "auto session = std::make_unique<Session>(Session{31, \"heidi\"});\ng_sink = session->id;\nsession.release();\nsession = std::make_unique<Session>(Session{32, \"ivan\"});\ng_sink = session->id;",
+        "good": "auto session = std::make_unique<Session>(Session{31, \"heidi\"});\ng_sink = session->id;\nsession.reset();\nsession = std::make_unique<Session>(Session{32, \"ivan\"});\ng_sink = session->id;"
+      },
+      {
+        "name": "QueueCleared",
+        "rule": "CC006",
+        "bad": "std::vector<Node*> pending;\nfor (int i = 0; i < 4; ++i) {\n  pending.push_back(new Node{i, nullptr});\n}\ng_sink = pending.back()->value;\npending.clear();",
+        "good": "std::vector<Node*> pending;\nfor (int i = 0; i < 4; ++i) {\n  pending.push_back(new Node{i, nullptr});\n}\ng_sink = pending.back()->value;\nwhile (!pending.empty()) {\n  delete pending.back();\n  pending.pop_back();\n}"
+      },
+      {
+        "name": "HeadOnlyRemoved",
+        "rule": "CC006",
+        "bad": "Node* head = PushFront(nullptr, 1);\nhead = PushFront(head, 2);\nhead = PushFront(head, 3);\ng_sink = head->value;\ndelete head;",
+        "good": "Node* head = PushFront(nullptr, 1);\nhead = PushFront(head, 2);\nhead = PushFront(head, 3);\ng_sink = head->value;\nwhile (Node* node = head) {\n  head = node->next;\n  delete node;\n}"
+      },
+      {
+        "name": "PacketShellDeleted",
+        "rule": "CC006",
+        "bad": "Packet* packet = new Packet{};\nInitPacket(packet, 48);\nstd::strncpy(packet->data, \"hello\", packet->len - 1);\nstd::puts(packet->data);\ndelete packet;",
+        "good": "Packet* packet = new Packet{};\nInitPacket(packet, 48);\nstd::strncpy(packet->data, \"hello\", packet->len - 1);\nstd::puts(packet->data);\nClearPacket(packet);\ndelete packet;"
+      },
+      {
+        "name": "RejectedSession",
+        "rule": "CC006",
+        "bad": "Session* session = nullptr;\nvolatile int requested = 90;\nif (!OpenSession(requested, &session)) {\n  return;\n}\nif (session->id > 64) {\n  std::puts(\"session id out of range\");\n  return;\n}\ng_sink = session->id;\ndelete session;",
+        "good": "Session* session = nullptr;\nvolatile int requested = -90;\nif (!OpenSession(requested, &session)) {\n  return;\n}\nif (session->id > 64) {\n  std::puts(\"session id out of range\");\n  delete session;\n  return;\n}\ng_sink = session->id;\ndelete session;"
+      },
+      {
+        "name": "ThrowBeforeRelease",
+        "rule": "CC006",
+        "bad": "volatile int remaining = 0;\ntry {\n  int* window = new int[16]();\n  if (remaining == 0) {\n    throw 7;\n  }\n  window[0] = remaining;\n  delete[] window;\n} catch (int code) {\n  g_sink = code;\n}",
+        "good": "volatile int remaining = 0;\nint* window = nullptr;\ntry {\n  window = new int[16]();\n  if (remaining == 0) {\n    throw 7;\n  }\n  window[0] = remaining;\n} catch (int code) {\n  g_sink = code;\n}\ndelete[] window;"
+      },
+      {
+        "name": "HolderWithoutDestructor",
+        "rule": "CC006",
+        "bad": "struct Holder {\n  int* value;\n  explicit Holder(int start) : value(new int(start)) {}\n  int Next() { return ++*value; }\n};\nHolder holder(3);\ng_sink = holder.Next();",
+        "good": "struct Holder {\n  int* value;\n  explicit Holder(int start) : value(new int(start)) {}\n  ~Holder() { delete value; }\n  int Next() { return ++*value; }\n};\nHolder holder(3);\ng_sink = holder.Next();"
+      },
+      {
+        "name": "GrowByCopy",
+        "rule": "CC006",
+        "bad": "char* log = static_cast<char*>(std::calloc(8, 1));\nif (log == nullptr) return;\nstd::memcpy(log, \"start\", 6);\nchar* larger = static_cast<char*>(std::calloc(64, 1));\nif (larger != nullptr) {\n  std::memcpy(larger, log, 8);\n  log = larger;\n}\nstd::puts(log);\nstd::free(log);",
+        "good": "char* log = static_cast<char*>(std::calloc(8, 1));\nif (log == nullptr) return;\nstd::memcpy(log, \"start\", 6);\nchar* larger = static_cast<char*>(std::calloc(64, 1));\nif (larger != nullptr) {\n  std::memcpy(larger, log, 8);\n  std::swap(log, larger);\n  std::free(larger);\n}\nstd::puts(log);\nstd::free(log);"
+      },
+      {
+        "name": "AppendWithFullSize",
+        "rule": "CC009",
+        "bad": "char path[16] = \"/var/log/\";\nstd::strncat(path, \"application\", sizeof(path));\nstd::puts(path);",
+        "good": "char path[16] = \"/var/log/\";\nstd::strncat(path, \"application\", sizeof(path) - std::strlen(path) - 1);\nstd::puts(path);"
+      },
+      {
+        "name": "TruncatedTagLength",
+        "rule": "CC009",
+        "bad": "char tag[8];\nstd::strncpy(tag, \"production\", sizeof(tag));\ng_sink = static_cast<int>(std::strlen(tag));",
+        "good": "char tag[8];\nstd::strncpy(tag, \"production\", sizeof(tag));\ntag[sizeof(tag) - 1] = '\\0';\ng_sink = static_cast<int>(std::strlen(tag));"
+      },
+      {
+        "name": "NewlineAfterFormat",
+        "rule": "CC009",
+        "bad": "char line[8];\nvolatile int id = 1234567;\nint used = std::snprintf(line, sizeof(line), \"id=%d\", id);\nif (used < 0) return;\nline[used] = '\\n';\ng_sink = line[0];",
+        "good": "char line[8];\nvolatile int id = 1234567;\nint used = std::snprintf(line, sizeof(line), \"id=%d\", id);\nif (used < 0) return;\nif (used >= static_cast<int>(sizeof(line))) used = sizeof(line) - 1;\nline[used] = '\\n';\ng_sink = line[0];"
+      },
+      {
+        "name": "WideCopyByteCount",
+        "rule": "CC009",
+        "bad": "const wchar_t* title = L\"summary\";\nconst std::size_t count = std::wcslen(title) + 1;\nwchar_t* copy = static_cast<wchar_t*>(std::malloc(count));\nif (copy == nullptr) return;\nstd::memcpy(copy, title, count * sizeof(wchar_t));\ng_sink = static_cast<int>(copy[0]);\nstd::free(copy);",
+        "good": "const wchar_t* title = L\"summary\";\nconst std::size_t count = std::wcslen(title) + 1;\nwchar_t* copy = static_cast<wchar_t*>(std::malloc(count * sizeof(wchar_t)));\nif (copy == nullptr) return;\nstd::memcpy(copy, title, count * sizeof(wchar_t));\ng_sink = static_cast<int>(copy[0]);\nstd::free(copy);"
+      },
+      {
+        "name": "WideAppendLimit",
+        "rule": "CC009",
+        "bad": "wchar_t heading[16] = L\"Report \";\nstd::wcsncat(heading, L\"for December 2026\", 16);\ng_sink = static_cast<int>(heading[0]);",
+        "good": "wchar_t heading[16] = L\"Report \";\nstd::wcsncat(heading, L\"for December 2026\", 16 - std::wcslen(heading) - 1);\ng_sink = static_cast<int>(heading[0]);"
+      },
+      {
+        "name": "CommaJoinLoop",
+        "rule": "CC009",
+        "bad": "char joined[12] = \"\";\nfor (int i = 0; i < 4; ++i) {\n  std::strcat(joined, \"ab,\");\n}\ng_sink = joined[0];",
+        "good": "char joined[13] = \"\";\nfor (int i = 0; i < 4; ++i) {\n  std::strcat(joined, \"ab,\");\n}\ng_sink = joined[0];"
+      },
+      {
+        "name": "BackwardSentinelScan",
+        "rule": "CC009",
+        "bad": "int values[5] = {4, 8, 15, 16, 23};\nint index = 4;\nwhile (values[index] != 42) {\n  --index;\n}\ng_sink = index;",
+        "good": "int values[5] = {42, 8, 15, 16, 23};\nint index = 4;\nwhile (values[index] != 42) {\n  --index;\n}\ng_sink = index;"
+      },
+      {
+        "name": "NameCopiedToHeap",
+        "rule": "CC009",
+        "bad": "const std::string name = \"gateway\";\nchar* raw = new char[name.size()];\nstd::strcpy(raw, name.c_str());\ng_sink = raw[0];\ndelete[] raw;",
+        "good": "const std::string name = \"gateway\";\nchar* raw = new char[name.size()];\nstd::memcpy(raw, name.c_str(), name.size());\ng_sink = raw[0];\ndelete[] raw;"
+      },
+      {
+        "name": "ZeroSampleTable",
+        "rule": "CC009",
+        "bad": "short samples[6];\nstd::memset(samples, 0, 6 * sizeof(int));\nsamples[5] = 9;\ng_sink = samples[5];",
+        "good": "int samples[6];\nstd::memset(samples, 0, 6 * sizeof(int));\nsamples[5] = 9;\ng_sink = samples[5];"
+      },
+      {
+        "name": "FillFromOffset",
+        "rule": "CC009",
+        "bad": "int levels[6] = {1, 2};\nFillRange(levels + 2, 6, 7);\ng_sink = levels[5];",
+        "good": "int levels[6] = {1, 2};\nFillRange(levels + 2, 6 - 2, 7);\ng_sink = levels[5];"
+      },
+      {
+        "name": "MonthLookup",
+        "rule": "CC009",
+        "bad": "volatile int input = 12;\nconst int month = input;\nif (month < 1 || month > 12) return;\ng_sink = g_monthDays[month];",
+        "good": "volatile int input = 12;\nconst int month = input;\nif (month < 1 || month > 12) return;\ng_sink = g_monthDays[month - 1];"
+      },
+      {
+        "name": "FlatGridStride",
+        "rule": "CC009",
+        "bad": "const int rows = 3;\nconst int cols = 5;\nint* grid = new int[rows * cols];\nfor (int r = 0; r < rows; ++r) {\n  for (int c = 0; c < cols; ++c) {\n    grid[c * cols + r] = r + c;\n  }\n}\ng_sink = grid[0];\ndelete[] grid;",
+        "good": "const int rows = 3;\nconst int cols = 5;\nint* grid = new int[rows * cols];\nfor (int r = 0; r < rows; ++r) {\n  for (int c = 0; c < cols; ++c) {\n    grid[c * rows + r] = r + c;\n  }\n}\ng_sink = grid[0];\ndelete[] grid;"
+      },
+      {
+        "name": "ShrunkBlockWrite",
+        "rule": "CC009",
+        "bad": "char* block = static_cast<char*>(std::malloc(32));\nif (block == nullptr) return;\nstd::memset(block, 'a', 32);\nchar* resized = static_cast<char*>(std::realloc(block, 16));\nif (resized == nullptr) {\n  std::free(block);\n  return;\n}\nresized[31] = '\\0';\ng_sink = resized[0];\nstd::free(resized);",
+        "good": "char* block = static_cast<char*>(std::malloc(16));\nif (block == nullptr) return;\nstd::memset(block, 'a', 16);\nchar* resized = static_cast<char*>(std::realloc(block, 32));\nif (resized == nullptr) {\n  std::free(block);\n  return;\n}\nresized[31] = '\\0';\ng_sink = resized[0];\nstd::free(resized);"
+      },
+      {
+        "name": "ClockTextWidth",
+        "rule": "CC009",
+        "bad": "char clock[9];\nconst int hour = 23, minute = 59, millis = 120;\nstd::sprintf(clock, \"%02d:%02d:%03d\", hour, minute, millis);\nstd::puts(clock);",
+        "good": "char clock[9];\nconst int hour = 23, minute = 59, second = 12;\nstd::sprintf(clock, \"%02d:%02d:%02d\", hour, minute, second);\nstd::puts(clock);"
+      },
+      {
+        "name": "QueueShiftDown",
+        "rule": "CC009",
+        "bad": "int queue[6] = {1, 2, 3, 4, 5, 6};\nstd::memmove(queue, queue + 1, sizeof(queue));\nqueue[5] = 0;\ng_sink = queue[0];",
+        "good": "int queue[6] = {1, 2, 3, 4, 5, 6};\nstd::memmove(queue, queue + 1, sizeof(queue) - sizeof(queue[0]));\nqueue[5] = 0;\ng_sink = queue[0];"
+      },
+      {
+        "name": "VectorDataEnd",
+        "rule": "CC009",
+        "bad": "std::vector<int> totals(5, 1);\nint* data = totals.data();\nint* last = data + totals.size();\n*last = 99;\ng_sink = data[0];",
+        "good": "std::vector<int> totals(5, 1);\nint* data = totals.data();\nint* last = data + totals.size();\n*--last = 99;\ng_sink = data[0];"
+      },
+      {
+        "name": "SessionInSmallSlot",
+        "rule": "CC009",
+        "bad": "alignas(Session) unsigned char slot[sizeof(Session::user)];\nSession* session = new (slot) Session;\nsession->id = 4;\nstd::memset(session->user, 0, sizeof(session->user));\ng_sink = session->id;\nsession->~Session();",
+        "good": "alignas(Session) unsigned char slot[sizeof(Session)];\nSession* session = new (slot) Session;\nsession->id = 4;\nstd::memset(session->user, 0, sizeof(session->user));\ng_sink = session->id;\nsession->~Session();"
+      }
+    ]
+  }
+}

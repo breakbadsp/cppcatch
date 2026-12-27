@@ -1,7 +1,12 @@
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <string>
+#include <string_view>
 void Observe(int);
 void ScalarLeak()
 {
@@ -410,7 +415,7 @@ int BugAfterGet(Reader *box)
   delete p;
   int v = box->Get();
   return *p + v;
-} // partial:unknown receiver+CC001
+} // CC001
 int SequencedClosure()
 {
   auto p = std::make_unique<int>(5);
@@ -485,7 +490,7 @@ const char *ArrayReturn()
 {
   const char *values[] = {"first"};
   return values[0];
-} // partial:array element initialization
+} // ok
 void PointerElements()
 {
   auto **table = new int *[2];
@@ -620,7 +625,7 @@ void InitializedTable()
   auto **table = new int *[1]{new int};
   delete table[0];
   delete[] table;
-} // partial:array element initialization
+} // ok
 int CopyLiveElement()
 {
   Entry rows[2];
@@ -693,7 +698,9 @@ int ReadIndirect()
   auto **t = new int *[2];
   t[1] = new int;
   delete t[1];
-  return **(t + 1);
+  const int value = **(t + 1);
+  delete[] t;
+  return value;
 } // CC001
 int ReplaceBytes(int *p)
 {
@@ -771,7 +778,9 @@ int CopyStalePointer()
   auto *p = new int;
   std::memcpy(t, &p, sizeof p);
   delete p;
-  return *t[0];
+  const int value = *t[0];
+  delete[] t;
+  return value;
 } // CC001
 int CopyBesideDeadPointer(int *p)
 {
@@ -780,7 +789,9 @@ int CopyBesideDeadPointer(int *p)
   t[1] = nullptr;
   delete t[0];
   std::memmove(t + 1, &p, sizeof p);
-  return *t[0];
+  const int value = *t[0];
+  delete[] t;
+  return value;
 } // CC001
 int EmptyWrite(int *p)
 {
@@ -788,7 +799,9 @@ int EmptyWrite(int *p)
   t[0] = new int;
   delete t[0];
   std::memcpy(t, &p, 0);
-  return *t[0];
+  const int value = *t[0];
+  delete[] t;
+  return value;
 } // CC001
 void CopyThroughPointer()
 {
@@ -814,6 +827,15 @@ int UnknownLengthGuard()
   char source[] = "abc";
   char dest[2]{};
   source[1] = 0;
+  if (std::strlen(source) > 2)
+  {
+    return dest[2];
+  }
+  return 0;
+} // ok
+int UnknownSourceGuard(const char *source)
+{
+  char dest[2]{};
   if (std::strlen(source) > 2)
   {
     return dest[2];
@@ -1074,3 +1096,1342 @@ void UnknownPointerSlot(int **p_address)
   slot = nullptr;
   delete value;
 } // partial:indirect load+CC003
+struct Inner
+{
+  int id;
+  char name[8];
+  int *ref;
+};
+struct Outer
+{
+  int id;
+  Inner inner;
+  int *ptr;
+  char tail[1];
+};
+void MemberTextTooLong(Outer *o)
+{
+  std::strcpy(o->inner.name, "abcdefgh");
+} // CC009
+void MemberTextFits(Outer *o)
+{
+  std::strcpy(o->inner.name, "abcdefg");
+} // ok
+void TrailingStorage(Outer *o)
+{
+  std::strcpy(o->tail, "longer than one");
+} // ok
+void UseParameterAfterDelete(Outer *o)
+{
+  delete o;
+  o->id = 1;
+} // CC001
+void ReplaceParameterMember(Outer *o)
+{
+  delete o->ptr;
+  o->ptr = nullptr;
+  delete o->ptr;
+} // ok
+void ReleaseThroughCopy(Outer *o)
+{
+  Outer *copy = o;
+  std::free(o);
+  std::free(copy);
+} // CC003
+void AssignedRecord()
+{
+  Outer a{}, b{};
+  a.ptr = new int(1);
+  b = a;
+  delete b.ptr;
+  *a.ptr = 2;
+} // CC001
+void SeparateNestedMembers(Outer *o)
+{
+  delete o->inner.ref;
+  o->ptr = new int(1);
+  *o->ptr = 2;
+} // ok
+struct Entity
+{
+  Entity *next;
+  int value;
+};
+void ReleaseList(Entity *e)
+{
+  while (e)
+  {
+    Entity *next = e->next;
+    delete e;
+    e = next;
+  }
+} // partial:loop unrolling
+void ReleaseListBeforeNext(Entity *e)
+{
+  while (e)
+  {
+    delete e;
+    e = e->next;
+  }
+} // partial:loop unrolling+CC001
+void ExpiredThenReleased()
+{
+  int *p = nullptr;
+  {
+    int local = 1;
+    p = &local;
+  }
+  delete p;
+} // CC004
+void RebuildInPlace()
+{
+  alignas(Entity) char storage[2 * sizeof(Entity)];
+  auto *first = new (storage) Entity;
+  auto *second = new (storage + sizeof(Entity)) Entity;
+  first->~Entity();
+  second->value = 1;
+  first = new (storage) Entity;
+  first->value = 2;
+} // ok
+int ReadDestroyedInPlace()
+{
+  alignas(Entity) char storage[sizeof(Entity)];
+  auto *entity = new (storage) Entity{nullptr, 1};
+  entity->~Entity();
+  return entity->value;
+} // CC001
+void DeletePlaced()
+{
+  alignas(Entity) char storage[sizeof(Entity)];
+  auto *entity = new (storage) Entity;
+  delete entity;
+} // CC004
+void RawStorage()
+{
+  void *storage = ::operator new(sizeof(Entity));
+  auto *entity = new (storage) Entity;
+  entity->~Entity();
+  ::operator delete(storage);
+} // ok
+void Report(const char *);
+bool Ready();
+void LeakBesideCall()
+{
+  auto *p = new int(1);
+  Report("done");
+} // partial:opaque call+CC006
+void LeakOnEarlyReturn()
+{
+  auto *p = new int(1);
+  if (!Ready())
+  {
+    return;
+  }
+  delete p;
+} // partial:opaque call+CC006
+void MatchingAnswers()
+{
+  int *p = nullptr;
+  if (Ready())
+  {
+    p = new int(1);
+  }
+  Report("between");
+  if (Ready())
+  {
+    delete p;
+  }
+} // partial:opaque call
+int mode;
+void MatchingGlobal()
+{
+  int *p = nullptr;
+  if (mode > 2)
+  {
+    p = new int(1);
+  }
+  Report("between");
+  if (mode > 2)
+  {
+    delete p;
+  }
+} // partial:opaque call
+void PassReleased()
+{
+  auto *text = new char[4]{};
+  delete[] text;
+  Report(text);
+} // partial:opaque call+CC001
+void Track(const void *);
+void PassReleasedKey()
+{
+  auto *text = new char[4]{};
+  delete[] text;
+  Track(text);
+} // partial:opaque call
+void LocalThrow()
+{
+  try
+  {
+    auto *p = new int(1);
+    throw 7;
+    delete p;
+  }
+  catch (const char *)
+  {
+  }
+  catch (int code)
+  {
+    code = 0;
+  }
+} // CC006
+void LocalThrowReleased()
+{
+  int *p = nullptr;
+  try
+  {
+    p = new int(1);
+    throw 7;
+  }
+  catch (int)
+  {
+    delete p;
+  }
+} // ok
+void InlineOrHeap()
+{
+  char local[8];
+  char *target = local;
+  if (Ready())
+  {
+    target = new char[16];
+  }
+  if (target != local)
+  {
+    delete[] target;
+  }
+} // partial:opaque call
+void ReadFlagTwice(int *flags)
+{
+  int a[2]{};
+  if (flags[0] == 1 && flags[0] != 1)
+  {
+    a[2] = 1;
+  }
+} // ok
+int KnownElements()
+{
+  int values[3] = {4, 5, 6};
+  int a[4]{};
+  values[1] = 3;
+  return a[values[1]];
+} // ok
+int KnownElementOutside()
+{
+  int values[3] = {3, 4, 5};
+  int a[4]{};
+  return a[values[1]];
+} // CC009
+struct Seat
+{
+  int row, number;
+};
+struct Ticket
+{
+  int *seat;
+  char code[4];
+};
+struct Pair
+{
+  int *ends[2];
+};
+int SeatPastEnd()
+{
+  Seat seats[2] = {{1, 2}, {3, 4}};
+  if (seats[1].number == 4)
+  {
+    return seats[2].row;
+  }
+  return 0;
+} // CC009
+int SeatNeverPastEnd()
+{
+  Seat seats[2] = {{1, 2}, {3, 4}};
+  if (seats[1].number != 4)
+  {
+    return seats[2].row;
+  }
+  return 0;
+} // ok
+int ReadReleasedTicket()
+{
+  Ticket tickets[2] = {{new int(1), "abc"}, {new int(2), "x"}};
+  delete tickets[0].seat;
+  const int value = *tickets[0].seat;
+  delete tickets[1].seat;
+  return value;
+} // CC001
+int ReadOtherTicket()
+{
+  Ticket tickets[2] = {{new int(1), "abc"}, {new int(2), "x"}};
+  delete tickets[0].seat;
+  const int value = *tickets[1].seat;
+  delete tickets[1].seat;
+  return value;
+} // ok
+void ForgetPairEnd()
+{
+  Pair pair{{new int, new int}};
+  delete pair.ends[0];
+} // CC006
+void ReleasePair()
+{
+  Pair pair{{new int, new int}};
+  delete pair.ends[0];
+  delete pair.ends[1];
+} // ok
+int GridPastEnd()
+{
+  int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};
+  return grid[1][3];
+} // CC009
+void ReleaseLocalElement()
+{
+  int value = 0;
+  int *items[1] = {&value};
+  delete items[0];
+} // CC004
+void CopyListedName()
+{
+  const char *names[] = {"ab", "cde"};
+  char dest[3];
+  __builtin_strcpy(dest, names[1]);
+} // CC009
+void CopyShortName()
+{
+  const char *names[] = {"ab", "cde"};
+  char dest[3];
+  __builtin_strcpy(dest, names[0]);
+} // ok
+int IndexCheckedInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  int index = std::atoi(text);
+  if (index < 0 || index >= 4)
+  {
+    return 0;
+  }
+  return data[index];
+} // ok
+int IndexMaskedInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  return text ? data[std::atoi(text) & 3] : 0;
+} // ok
+int IndexCheckedCopy()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  int index = std::atoi(text);
+  unsigned copy = static_cast<unsigned>(index);
+  return copy < 4 ? data[index] : 0;
+} // ok
+int IndexHalfCheckedInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  int index = std::atoi(text);
+  return index < 4 ? data[index] : 0;
+} // CC009
+int IndexOffByOneInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  unsigned index = std::strtoul(text, nullptr, 10);
+  return index <= 4 ? data[index] : 0;
+} // CC009
+struct Part
+{
+  int value;
+  ~Part()
+  {
+    value = 0;
+  } // ok
+};
+struct Assembly
+{
+  Part first;
+  Part second;
+};
+int UseSiblingOfDeadPart(Assembly *p_assembly)
+{
+  p_assembly->first.~Part();
+  int value = p_assembly->second.value;
+  new (&p_assembly->first) Part{3};
+  return value;
+} // ok
+int UseDeadPart(Assembly *p_assembly)
+{
+  p_assembly->first.~Part();
+  int value = p_assembly->first.value;
+  new (&p_assembly->first) Part{3};
+  return value;
+} // CC001
+int UseReplacedPart(Assembly *p_assembly)
+{
+  p_assembly->first.~Part();
+  new (&p_assembly->first) Part{3};
+  return p_assembly->first.value;
+} // ok
+struct PartSlot
+{
+  alignas(Part) unsigned char storage[sizeof(Part)];
+  bool filled = false;
+  void Fill()
+  {
+    new (storage) Part{1};
+    filled = true;
+  } // ok
+  void Reset()
+  {
+    if (filled)
+    {
+      reinterpret_cast<Part *>(storage)->~Part();
+      filled = false;
+    }
+  } // ok
+};
+void ResetSlotTwice()
+{
+  PartSlot slot;
+  slot.Fill();
+  slot.Reset();
+  slot.Reset();
+} // ok
+void ReleaseThroughStoredEnd()
+{
+  char *text = static_cast<char *>(std::malloc(8));
+  if (!text)
+  {
+    return;
+  }
+  std::strcpy(text, "12");
+  char *end = nullptr;
+  long value = std::strtol(text, &end, 10);
+  *end = static_cast<char>(value);
+  std::free(text);
+  *end = 0;
+} // CC001
+void ReleaseInHandler(int p_count)
+{
+  int *value = new int(1);
+  delete value;
+  try
+  {
+    int *more = new int[p_count];
+    delete[] more;
+  }
+  catch (const std::bad_alloc &)
+  {
+    *value = 2;
+  }
+} // partial:exception handler
+struct Link
+{
+  int payload;
+  int node;
+};
+void ReleaseContainer()
+{
+  Link *link = new Link{1, 2};
+  int *node = &link->node;
+  Link *owner = reinterpret_cast<Link *>(reinterpret_cast<char *>(node) - offsetof(Link, node));
+  delete owner;
+} // ok
+void ReleaseOnFlag(unsigned p_flags)
+{
+  int *value = nullptr;
+  if (p_flags & 1)
+  {
+    value = new int(1);
+  }
+  if (p_flags & 1)
+  {
+    delete value;
+  }
+} // ok
+void LeakOnOtherFlag(unsigned p_flags)
+{
+  int *value = nullptr;
+  if (p_flags & 1)
+  {
+    value = new int(1);
+  }
+  if (p_flags & 2)
+  {
+    delete value;
+  }
+} // CC006
+void KeepSizeThroughCast(int p_count)
+{
+  int *value = p_count > 0 ? new int(1) : nullptr;
+  std::size_t count = p_count;
+  if (p_count > 0 && count > 0)
+  {
+    delete value;
+  }
+} // ok
+void EndAtPrintedLength(int p_value)
+{
+  char text[8];
+  int length = std::snprintf(text, sizeof text, "%d-%d", p_value, p_value);
+  if (length < static_cast<int>(sizeof text))
+  {
+    text[length] = 0;
+  }
+} // ok
+void EndPastPrintedLength(int p_value)
+{
+  char text[8];
+  int length = std::snprintf(text, sizeof text, "%d-%d", p_value, p_value);
+  text[length] = 0;
+} // CC009
+void GrowWhenFull(int p_count, int p_capacity)
+{
+  int *data = new int[4]{};
+  if (p_count == p_capacity)
+  {
+    delete[] data;
+    data = new int[16]{};
+  }
+  data[8] = 1;
+  delete[] data;
+} // partial:symbolic comparison
+int CopyThroughSmallBuffer(const char *p_text)
+{
+  char local[8];
+  char *buffer = local;
+  std::size_t length = std::strlen(p_text);
+  if (length >= sizeof local)
+  {
+    buffer = static_cast<char *>(std::malloc(length + 1));
+    if (!buffer)
+    {
+      return 0;
+    }
+  }
+  std::memcpy(buffer, p_text, length + 1);
+  int first = buffer[0];
+  if (length >= sizeof local)
+  {
+    std::free(buffer);
+  }
+  return first;
+} // partial:unknown string length
+void ReleaseOnSameSize(const std::string &p_text)
+{
+  int *value = nullptr;
+  if (p_text.size() > 3)
+  {
+    value = new int(1);
+  }
+  if (p_text.size() > 3)
+  {
+    delete value;
+  }
+} // ok
+void LeakOnLongText(const std::string &p_text)
+{
+  int *value = new int(1);
+  if (p_text.size() > 3)
+  {
+    return;
+  }
+  delete value;
+} // CC006
+int IndexCheckedQuotient(const char *p_text)
+{
+  int data[64] = {};
+  unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index / 8 < 8 ? data[index] : 0;
+} // ok
+int IndexLooseQuotient(const char *p_text)
+{
+  int data[63] = {};
+  unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index / 8 < 8 ? data[index] : 0;
+} // CC009
+int IndexCheckedMask(const char *p_text)
+{
+  int data[128] = {};
+  int index = std::atoi(p_text);
+  return index & ~0x7f ? 0 : data[index];
+} // ok
+int IndexCheckedBytes(const char *p_text)
+{
+  int data[8] = {};
+  int count = std::atoi(p_text);
+  if (count <= 0 || count * sizeof(int) > sizeof data)
+  {
+    return 0;
+  }
+  return data[count - 1];
+} // ok
+int IndexComputedBeforeCheck(const char *p_text)
+{
+  int data[4] = {};
+  int index = std::atoi(p_text);
+  int row = index / 8;
+  int last = index * 3;
+  if (index < 0 || index >= 32)
+  {
+    return 0;
+  }
+  return data[row] + (index < 2 ? data[last] : 0);
+} // ok
+int IndexWrappedCheck(const char *p_text)
+{
+  int data[4] = {};
+  std::size_t index = std::strtoul(p_text, nullptr, 10);
+  return index + 1 < 5 ? data[index] : 0;
+} // CC009
+int IndexMagnitude(const char *p_text)
+{
+  int data[4] = {};
+  int index = std::atoi(p_text);
+  return std::abs(index) < 4 ? data[index] : 0;
+} // CC009
+void ReleaseOnShiftedFlag(unsigned p_flags)
+{
+  int *value = nullptr;
+  if (p_flags & 4)
+  {
+    value = new int(1);
+  }
+  if ((p_flags >> 2) & 1)
+  {
+    delete value;
+  }
+} // partial:related conditions
+// Each defect below has a control that differs only in the fact the finding needs.
+void ViewReplaced(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  p_text = std::string_view();
+  if (p_text.empty())
+  {
+    delete value;
+  }
+} // CC003
+void ViewKept(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  const std::string_view copy = p_text;
+  if (copy.empty())
+  {
+    delete value;
+  }
+} // ok
+void ViewCutShorter(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (p_text.size() > 3)
+  {
+    delete value;
+  }
+  p_text = p_text.substr(0, 2);
+  if (p_text.size() <= 3)
+  {
+    delete value;
+  }
+} // CC003
+void ViewCutNotEmpty(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (p_text.empty())
+  {
+    delete value;
+  }
+  p_text = p_text.substr(0, 4);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+} // ok
+void MovedText(std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  const std::string taken = std::move(p_text);
+  if (p_text.empty())
+  {
+    delete value;
+  }
+} // partial:related conditions+CC003
+void MovedTextTarget(std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  const std::string taken = std::move(p_text);
+  if (taken.empty())
+  {
+    delete value;
+  }
+} // ok
+int UnsignedDifference(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return 3 - index < 9 ? data[index] : 0;
+} // CC009
+int UnsignedDifferenceSafe(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return 3 - index < 4 ? data[index] : 0;
+} // ok
+int UnsignedProduct(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index * 4 < 16 ? data[index] : 0;
+} // CC009
+int UnsignedProductSafe(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index < 100 && index * 4 < 16 ? data[index] : 0;
+} // ok
+void WideDifference(std::size_t p_count)
+{
+  int *value = new int(1);
+  if (p_count <= 10)
+  {
+    delete value;
+    return;
+  }
+  if (10 - p_count > 100)
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void WideDifferenceSafe(std::size_t p_count)
+{
+  int *value = new int(1);
+  if (10 - p_count <= 10)
+  {
+    delete value;
+  }
+  if (p_count > 10)
+  {
+    delete value;
+  }
+} // partial:related conditions
+void NegativeAsSize(int p_count)
+{
+  int *value = new int(1);
+  if (p_count >= 0)
+  {
+    delete value;
+    return;
+  }
+  if (static_cast<std::size_t>(p_count) > 100)
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void NegativeAsSizeSafe(int p_count)
+{
+  int *value = new int(1);
+  if (static_cast<std::size_t>(p_count) <= INT32_MAX)
+  {
+    delete value;
+  }
+  if (p_count < 0)
+  {
+    delete value;
+  }
+} // partial:related conditions
+int EvenIndex(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index % 2 == 0 ? data[index] : 0;
+} // CC009
+int EvenIndexSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index % 2 == 0 && index >= 0 && index < 4 ? data[index] : 0;
+} // ok
+struct Label
+{
+  char text_[8];
+  int count_;
+};
+void ReplacedRecord()
+{
+  Label small{"ab", 1};
+  const Label large{"abcdefg", 1};
+  small = large;
+  char copy[4];
+  std::strcpy(copy, small.text_);
+} // CC009
+void ReplacedRecordSafe()
+{
+  Label large{"abcdefg", 1};
+  const Label small{"ab", 1};
+  large = small;
+  char copy[4];
+  std::strcpy(copy, large.text_);
+} // ok
+int MagnitudeBelow(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index >= 0 && index <= 5 && std::abs(index) >= 1 ? data[index - 1] : 0;
+} // CC009
+int MagnitudeBelowSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index >= 0 && index <= 4 && std::abs(index) >= 1 ? data[index - 1] : 0;
+} // ok
+void TextAndLength(const char *p_text)
+{
+  int *value = new int(1);
+  if (*p_text)
+  {
+    delete value;
+  }
+  if (std::strlen(p_text) != 1)
+  {
+    delete value;
+  }
+} // partial:unknown string length+CC003
+void TextOrLength(const char *p_text)
+{
+  int *value = new int(1);
+  if (!*p_text)
+  {
+    delete value;
+  }
+  if (std::strlen(p_text) > 0)
+  {
+    delete value;
+  }
+} // partial:unknown string length
+void MaskAndRemainder(unsigned p_flags)
+{
+  int *value = new int(1);
+  if (p_flags % 4 != 0)
+  {
+    delete value;
+    return;
+  }
+  if (!(p_flags & 1))
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void MaskOrRemainder(unsigned p_flags)
+{
+  int *value = new int(1);
+  if (p_flags % 4 == 0)
+  {
+    delete value;
+  }
+  if (p_flags & 3)
+  {
+    delete value;
+  }
+} // ok
+void EmptyOrLiteral(const std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  if (p_text == "a")
+  {
+    *value = 2;
+  }
+  if (p_text.empty())
+  {
+    delete value;
+  }
+} // CC001
+void EmptyOrEqual(const std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  if (p_text == "")
+  {
+    delete value;
+  }
+} // ok
+void OddOnlyPositive(int p_number)
+{
+  int *value = new int(1);
+  if (p_number % 2 == 0)
+  {
+    delete value;
+  }
+  if (p_number % 2 == 1)
+  {
+    delete value;
+  }
+} // CC006
+void OddEitherSign(int p_number)
+{
+  int *value = new int(1);
+  if (p_number % 2 == 0)
+  {
+    delete value;
+  }
+  if (p_number % 2 == 1 || p_number % 2 == -1)
+  {
+    delete value;
+  }
+} // ok
+struct Turns
+{
+  unsigned count_ : 2;
+};
+void NarrowCounterWraps()
+{
+  int *value = new int(1);
+  Turns turns{3};
+  ++turns.count_;
+  delete value;
+  if (turns.count_ == 0)
+  {
+    delete value;
+  }
+} // CC003
+void NarrowCounterFits()
+{
+  int *value = new int(1);
+  Turns turns{2};
+  ++turns.count_;
+  delete value;
+  if (turns.count_ == 0)
+  {
+    delete value;
+  }
+} // ok
+void PointersCopied()
+{
+  int *from[2] = {new int(1), new int(2)};
+  int *to[2];
+  std::memcpy(to, from, sizeof(from));
+  delete to[0];
+  delete to[1];
+  delete from[1];
+} // CC003
+void PointersCopiedSafe()
+{
+  int *from[2] = {new int(1), new int(2)};
+  int *to[2];
+  std::memcpy(to, from, sizeof(from));
+  delete to[0];
+  delete to[1];
+} // ok
+void InputOffset(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  if (index < 4)
+  {
+    *(data + index) = 1;
+  }
+} // CC009
+void InputOffsetSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  if (index >= 0 && index < 4)
+  {
+    *(data + index) = 1;
+  }
+} // ok
+void InputOffsetBack(const char *p_text)
+{
+  int data[4] = {};
+  int *last = data + 3;
+  const int index = std::atoi(p_text);
+  if (index >= 0 && index <= 4)
+  {
+    last -= index;
+    *last = 1;
+  }
+} // CC009
+void InputOffsetBackSafe(const char *p_text)
+{
+  int data[4] = {};
+  int *last = data + 3;
+  const int index = std::atoi(p_text);
+  if (index >= 0 && index < 4)
+  {
+    last -= index;
+    *last = 1;
+  }
+} // ok
+void InputSize(const char *p_text)
+{
+  char data[16];
+  const int size = std::atoi(p_text);
+  if (size <= 16)
+  {
+    std::memset(data, 1, size);
+  }
+} // CC009
+void InputSizeSafe(const char *p_text)
+{
+  char data[16];
+  const int size = std::atoi(p_text);
+  if (size >= 0 && size <= 16)
+  {
+    std::memset(data, 1, size);
+  }
+} // ok
+void InputPadding(const char *p_text)
+{
+  char data[16];
+  const unsigned size = std::strtoul(p_text, nullptr, 10);
+  if (size <= 17)
+  {
+    std::strncpy(data, "a", size);
+  }
+} // CC009
+void InputPaddingSafe(const char *p_text)
+{
+  char data[16];
+  const unsigned size = std::strtoul(p_text, nullptr, 10);
+  if (size <= 16)
+  {
+    std::strncpy(data, "a", size);
+  }
+} // ok
+void InputLoop(const char *p_text)
+{
+  int data[4] = {};
+  const int count = std::atoi(p_text);
+  if (count > 0 && count <= 4)
+  {
+    for (int i = 0; i <= count; ++i)
+    {
+      data[i] = 1;
+    }
+  }
+} // CC009
+void InputLoopSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int count = std::atoi(p_text);
+  if (count > 0 && count <= 4)
+  {
+    for (int i = 0; i < count; ++i)
+    {
+      data[i] = 1;
+    }
+  }
+} // ok
+void WideTypeTwice(unsigned __int128 p_number)
+{
+  int *value = new int(1);
+  if (p_number == 0)
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void WideTypeOnce(__int128 p_number)
+{
+  int *value = new int(1);
+  if (p_number > 5)
+  {
+    delete value;
+  }
+  if (p_number <= 5)
+  {
+    delete value;
+  }
+} // ok
+void WideTypeRelated(__int128 p_number)
+{
+  int *value = new int(1);
+  if (p_number + 1 > 5)
+  {
+    delete value;
+  }
+  if (p_number <= 4)
+  {
+    delete value;
+  }
+} // partial:related conditions
+int RealCheck(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  const double real = index;
+  return real >= 0 && real < 4 ? data[index] : 0;
+} // partial:related conditions
+int RealCheckAfter(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  const int value = data[index];
+  const double real = index;
+  return real >= 0 && real < 4 ? value : 0;
+} // CC009
+int ViewPrefixPastEnd()
+{
+  char text[] = "abc";
+  std::string_view view(text);
+  view.remove_prefix(2);
+  return view.data()[2];
+} // CC009
+int ViewSuffixKeepsStart()
+{
+  char text[] = "abc";
+  std::string_view view(text);
+  view.remove_suffix(2);
+  return view.data()[2];
+} // ok
+int SlicePastEnd()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  return view.substr(1).data()[3];
+} // CC009
+int SliceBeforeStart()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  return view.substr(1).data()[-1];
+} // ok
+int SliceTextLength()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  int data[2] = {};
+  return data[std::strlen(view.substr(1).data())];
+} // CC009
+int SliceTextLengthSafe()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  int data[2] = {};
+  return data[std::strlen(view.substr(2).data())];
+} // ok
+int SwappedView()
+{
+  char first[] = "abc", second[] = "x";
+  std::string_view left(first), right(second);
+  left.swap(right);
+  return left.data()[2];
+} // CC009
+int SwappedViewSafe()
+{
+  char first[] = "abc", second[] = "x";
+  std::string_view left(first), right(second);
+  left.swap(right);
+  return right.data()[2];
+} // ok
+int SliceMatches()
+{
+  char text[] = "abc";
+  const auto view = std::string_view(text).substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "bc" ? *value : 0;
+} // CC001
+int SliceDiffers()
+{
+  char text[] = "abc";
+  const auto view = std::string_view(text).substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "ab" ? *value : 0;
+} // ok
+int SliceMatchesSize(std::string_view p_text)
+{
+  const auto view = p_text.substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "bc" && view.size() == 2 ? *value : 0;
+} // CC001
+int SliceExcludesSize(std::string_view p_text)
+{
+  const auto view = p_text.substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "bc" && view.size() > 2 ? *value : 0;
+} // partial:related conditions
+int TwoOffsets(const char *p_text)
+{
+  int data[4] = {};
+  const int n = std::atoi(p_text);
+  return n >= 0 && n <= 2 ? *(data + n + n) : 0;
+} // CC009
+int TwoOffsetsSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int n = std::atoi(p_text);
+  return n >= 0 && n <= 2 ? *(data + n - n) : 0;
+} // ok
+int RealGuard(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<double>(p_n) < 6.0 ? *value : 0;
+} // CC001
+int RealGuardSafe(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<double>(p_n) < 4.0 ? *value : 0;
+} // ok
+int RoundedGuard(unsigned p_n)
+{
+  int *value = new int(1);
+  delete value;
+  const auto rounded = static_cast<unsigned>(static_cast<float>(p_n));
+  return p_n > 16777216 && rounded == 16777216 ? *value : 0;
+} // partial:related conditions
+int RoundedGuardSafe(unsigned p_n)
+{
+  int *value = new int(1);
+  delete value;
+  const auto rounded = static_cast<unsigned>(static_cast<float>(p_n));
+  return p_n > 16777216 && rounded == 1 ? *value : 0;
+} // partial:related conditions
+int WideGuard(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<__int128>(p_n) * 2 < 12 ? *value : 0;
+} // CC001
+int WideGuardSafe(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<__int128>(p_n) * 2 < 8 ? *value : 0;
+} // ok
+int LargeProduct()
+{
+  const auto largest = static_cast<std::uint64_t>(-1);
+  int data[1] = {};
+  return data[largest * largest];
+} // CC009
+int LargeProductSafe()
+{
+  const auto largest = static_cast<std::uint64_t>(-1);
+  int data[2] = {};
+  return data[largest * largest];
+} // ok
+int DivisorGuard(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && 5 / p_n > 0 ? *value : 0;
+} // CC001
+int DivisorGuardSafe(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && 5 / p_n > 1 ? *value : 0;
+} // partial:related conditions
+int SparseInput(const char *p_text)
+{
+  const int n = std::atoi(p_text);
+  int data[4] = {};
+  return n % 101 == 44 && n % 103 == 32 ? data[n] : 0;
+} // partial:related conditions
+int SparseInputSafe(const char *p_text)
+{
+  const int n = std::atoi(p_text);
+  int data[4] = {};
+  return n % 101 == 44 && n % 103 == 32 ? data[n & 3] : 0;
+} // ok
+int SharedSums(unsigned p_x, unsigned p_y)
+{
+  int *value = new int(1);
+  delete value;
+  for (int i = 0; i < 38; ++i)
+  {
+    p_x += p_y;
+    p_y += p_x;
+  }
+  return p_x == 0 ? *value : 0;
+} // CC001
+int SharedSumsSafe(unsigned p_x, unsigned p_y)
+{
+  int *value = new int(1);
+  for (int i = 0; i < 38; ++i)
+  {
+    p_x += p_y;
+    p_y += p_x;
+  }
+  const int result = p_x == 0 ? *value : 0;
+  delete value;
+  return result;
+} // ok
+int RepeatedComparison(int p_x)
+{
+  for (int i = 0; i < 40; ++i)
+  {
+    p_x = (p_x == 2) + 1;
+  }
+  int data[2] = {};
+  return data[p_x];
+} // CC009
+int RepeatedComparisonSafe(int p_x)
+{
+  for (int i = 0; i < 40; ++i)
+  {
+    p_x = (p_x == 2) + 1;
+  }
+  int data[3] = {};
+  return data[p_x];
+} // ok

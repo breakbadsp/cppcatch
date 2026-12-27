@@ -70,7 +70,7 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace)
         continue;
       }
       Finding finding{access.call_.line_ ? access.call_ : access.at_,
-                      10,
+                      kRaceRule,
                       std::format("possible data race on '{}' during {}", access.name_,
                                   access.write_ ? "write" : "read"),
                       {}};

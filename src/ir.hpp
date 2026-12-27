@@ -77,7 +77,20 @@ enum class Op
   Compound,
   Clobber,
   Complement,
-  Length
+  Length,
+  Construct,
+  Text,
+  Fill,
+  CopyText,
+  Format,
+  Read,
+  Alias,
+  // Forms a view and says how long it is.
+  View,
+  // A new string of the same length as its source.
+  SameLength,
+  // Compares a text with a literal. Zero means equal.
+  Match
 };
 struct Instruction
 {
@@ -87,6 +100,7 @@ struct Instruction
   int number_{};
   int bytes_{};
   int length_{-1};
+  int maximum_{-1};
   bool heap_destructor_{};
   Slot extent_{};
   Kind kind_{};
@@ -95,6 +109,23 @@ struct Instruction
   std::vector<Slot> args_{};
   std::vector<Slot> mutable_scalars_{};
   std::vector<Slot> mutable_pointers_{};
+  // Arguments passed by value to a parameter that points to a complete object type.
+  std::vector<Slot> pointees_{};
+  // Numbers that a format prints.
+  std::vector<Slot> numbers_{};
+  // Identifies the callee, so that two results of one function can be related.
+  int origin_{};
+  // Integer types of the first and second operand: the width in bits, negative
+  // when signed. For an access, the second operand is the index.
+  int domain_{}, right_domain_{};
+};
+// An array that outlives a call. Every function that names it sees one object.
+struct SharedArray
+{
+  Slot slot_{};
+  int id_{};
+  int bytes_{};
+  Location at_{};
 };
 struct Parameter
 {
@@ -112,6 +143,9 @@ struct Function
   Slot slots_{};
   bool root_{};
   std::map<Slot, int> globals_;
+  std::vector<SharedArray> arrays_;
+  // The source file that holds the body, or zero for one from a header.
+  int unit_{};
 };
 using Program = std::map<int, Function>;
 struct Note
@@ -120,6 +154,9 @@ struct Note
   std::string text_;
   auto operator<=>(const Note &) const = default;
 };
+inline constexpr int kRaceRule = 10;
+// Opens the history of an object that the analyzed function did not create.
+inline constexpr char kUnknownOrigin[] = "object of unknown origin";
 struct Finding
 {
   Location at_;

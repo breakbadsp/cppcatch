@@ -308,6 +308,153 @@ int main(){
     assert lowered == ["3", "2", "1"], events
 
 
+def check_linking(directory):
+    """Calls, globals and fields resolve across files. File-local names do not."""
+    header = directory / "node.h"
+    header.write_text("""#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct Node { int *data; };
+void ReleaseNode(struct Node *node);
+void PrintWide(const wchar_t *text);
+#ifdef __cplusplus
+}
+#endif
+void Release(int *value);
+void Keep(int *value);
+""")
+    library = directory / "library.cpp"
+    library.write_text("""#include "node.h"
+static void Finish(int *value) { delete value; }
+void Release(int *value) { Finish(value); }
+void Keep(int *value) { *value = 1; }
+""")
+    plain = directory / "node.c"
+    plain.write_text("""#include <stdlib.h>
+#include <wchar.h>
+#include "node.h"
+void ReleaseNode(struct Node *node)
+{
+  free(node->data);
+}
+void PrintWide(const wchar_t *text) { wprintf(L"%ls", text); }
+""")
+    user = directory / "user.cpp"
+    user.write_text("""#include <cstdlib>
+#include "node.h"
+static void Finish(int *value) { *value = 2; }
+void Twice()
+{
+  int *value = new int(1);
+  Release(value);
+  Release(value);
+}
+void Again()
+{
+  int *value = new int(1);
+  Release(value);
+  Keep(value);
+}
+void Once()
+{
+  int *value = new int(1);
+  Finish(value);
+  Release(value);
+}
+void Lost()
+{
+  int *value = new int(1);
+  Keep(value);
+}
+void FieldTwice()
+{
+  Node node{static_cast<int *>(std::malloc(4))};
+  ReleaseNode(&node);
+  std::free(node.data);
+}
+void FieldOnce()
+{
+  Node node{static_cast<int *>(std::malloc(4))};
+  ReleaseNode(&node);
+}
+void PrintReleased()
+{
+  wchar_t *text = new wchar_t[2]{};
+  delete[] text;
+  PrintWide(text);
+}
+""")
+    sources = [library, plain, user]
+    for order in (sources, sources[::-1]):
+        report = json.loads(run("--json", *order, "--", expected=1).stdout)
+        assert all(f["status"] == "complete" for f in report["functions"]), report
+        found = [(Path(f["at"].rsplit(":", 2)[0]).name, line(f), f["rule"]) for f in report["findings"]]
+        # A defect that a caller causes is reported at its call, once for each caller.
+        assert sorted(found) == [("user.cpp", 8, "CC003"), ("user.cpp", 14, "CC001"),
+                                 ("user.cpp", 26, "CC006"), ("user.cpp", 31, "CC003"),
+                                 ("user.cpp", 42, "CC001")], found
+    alone = json.loads(run("--json", user, "--", expected=1).stdout)
+    assert [line(f) for f in alone["findings"]] == [42] and {f["name"]: f["status"] for f in alone["functions"]}["Twice"] == "partial", alone
+
+
+def check_shared_names(directory):
+    """A repeated external name keeps every body, whatever the order of the files."""
+    first = directory / "first.cpp"
+    first.write_text("""int limits[2] = {1, 2};
+void Consume(int *) {}
+void Raise() { limits[0] = 4; }
+int main()
+{
+  int *value = new int(1);
+  int result = *value;
+  delete value;
+  return result;
+}
+""")
+    second = directory / "second.cpp"
+    second.write_text("""void Consume(int *value) { delete value; }
+int main()
+{
+  int *value = new int(1);
+  delete value;
+  return *value;
+}
+""")
+    caller = directory / "caller.cpp"
+    caller.write_text("""extern int limits[2];
+void Consume(int *);
+void Raise();
+void PassOn()
+{
+  int *value = new int(1);
+  Consume(value);
+}
+int Raised()
+{
+  int data[4]{};
+  limits[0] = 1;
+  Raise();
+  return data[limits[0]];
+}
+int Lowered()
+{
+  int data[4]{};
+  Raise();
+  limits[0] = 1;
+  return data[limits[0]];
+}
+""")
+    sources = [first, second, caller]
+    for order in (sources, sources[::-1], [second, first, caller]):
+        report = json.loads(run("--json", *order, "--", expected=1).stdout)
+        found = sorted((Path(f["at"].rsplit(":", 2)[0]).name, line(f), f["rule"]) for f in report["findings"])
+        assert found == [("caller.cpp", 14, "CC009"), ("second.cpp", 6, "CC001")], found
+        assert sum(f["name"] == "main" for f in report["functions"]) == 2, report
+        # Nothing says which body the call reaches.
+        assert {f["name"]: f["status"] for f in report["functions"]}["PassOn"] == "partial", report
+
+
 check_suite(fixtures)
 check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
@@ -317,3 +464,5 @@ with tempfile.TemporaryDirectory() as temp:
     check_reference_gaps(Path(temp))
     check_later_reference_writes(Path(temp))
     check_cleanup(Path(temp))
+    check_linking(Path(temp))
+    check_shared_names(Path(temp))

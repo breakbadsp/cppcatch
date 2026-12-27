@@ -27,6 +27,10 @@ with a compilation database, pass the build directory and the source files.
 build/cppcatch -p build --json src/engine.cpp
 ```
 
+Name several source files in one command to follow calls, globals and fields
+between them. A function defined in a file that you leave out stays unknown.
+So does a function that several files define under one external name.
+
 Use trusted build inputs. Run with `--headers` to include project header
 definitions, `--dump-ir` to see branch targets and `--trace` to follow executed
 operations on stderr. JSON includes findings, notes, parse status and coverage
@@ -38,10 +42,22 @@ or invocation error. Always inspect coverage, including when the exit code is 0.
 The [Phase 1 design](docs/phase-1-design.md) describes CC001 through CC008.
 The memory pass also handles ordinary integral and enum `switch` dispatch,
 fallthrough and cleanup. Its per-function results appear in `functions`.
-Partial analysis can produce findings, but uncertain ownership suppresses leak
-reports. A switch covering all named enumerators can still receive an unnamed
+Partial analysis can produce findings, because each one rests on a path that was
+followed in full up to that point. Uncertain ownership suppresses leak reports.
+A loop with an unknown condition runs three times and then leaves, which
+records a `loop unrolling` gap. A switch covering all named enumerators can still receive an unnamed
 value. If only that possibility leads to a leak, CppCatch records an
 `unnamed enum value` gap. Skipped functions have no memory verdict.
+Two checks on one number or text can exclude each other in a way that the analyzer
+cannot follow. It then reports no leak and records a `related conditions` gap.
+A `catch` block entered from an unknown call is not explored, which records an
+`exception handler` gap. Throws written in the visible code are followed.
+A defect inside a helper that received an object already in a bad state is
+reported at the outermost such call, once for each caller.
+
+Common C library functions have effect tables in `src/library.cpp`. Any other
+function without a visible body is an `opaque call`. It may keep, change or
+release what it receives, so CppCatch reports no leak that depends on it.
 
 For a raw pointer returned after a proven release, CppCatch reports CC002
 at the return and follows the allocation into a visible caller. A later
@@ -51,9 +67,21 @@ the target preserves the pointer value when copying it. C++ leaves that
 
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,
-including selected `memcpy`, `memmove` and `memset` calls. Forming a one-past
-address is allowed. Unknown sizes, symbolic indices and general subobject
-bounds can go unchecked even in a completed function.
+including C string, formatting and scanning calls whose text length is known.
+Forming a one-past address is allowed. An index that comes from outside the
+program through `atoi`, `strtol` and their relatives, or through a number read
+by `scanf`, is reported when the checks leave a value that is out of range. The
+same holds for a pointer offset and for the size of a `memset`, `memcpy` or
+`strncpy`. Checks follow C++ arithmetic, including wraparound and conversions,
+and a report needs one value that passes every check on its path. Other
+unknown sizes and indices can go unchecked even in a completed function. That
+includes parameters, the length of a `std::string` and results of `getchar`,
+`read`, `fread` and `snprintf` with `%s`. A path that depends on how two unknown
+numbers relate, or an index computed from an input and another unknown number,
+gets no CC009. The function is `partial`. Some integer comparisons survive
+conversion to `double`, and some widened operations fit in 64 bits. When a
+finding depends on an unsupported conversion or operation, the path can
+instead end with a `related conditions` gap.
 
 **CC010** reports a possible race with both access locations and the worker
 launch sites. It looks for overlapping accesses to the same scalar or field

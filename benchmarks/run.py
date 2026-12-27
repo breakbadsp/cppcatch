@@ -25,7 +25,7 @@ def location(item):
 def invoke(binary, case, timeout):
     start = time.monotonic_ns()
     try:
-        process = subprocess.run([binary, "--json", case.source, *case.flags], capture_output=True,
+        process = subprocess.run([binary, "--json", case.source, *case.companions, *case.flags], capture_output=True,
                                  text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"error": "timeout"}
@@ -251,7 +251,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "build/benchmark.json")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--suite", nargs="+", choices=["fixtures", "extensions", "bounds", "races",
-                        "juliet", "juliet-wide", "projects", "history", "database", "compatibility"],
+                        "juliet", "juliet-wide", "juliet-linked", "projects", "history", "database", "compatibility"],
                         default=["fixtures"])
     parser.add_argument("--root", type=Path, default=Path.home() / "src")
     parser.add_argument("--juliet", type=Path, default=ROOT / "build/juliet.zip")
@@ -274,6 +274,8 @@ def main():
                    "bounds": lambda: fixtures("bounds"), "races": lambda: fixtures("races"),
                    "juliet": lambda: juliet(args.juliet, Path(work)/"juliet"),
                    "juliet-wide": lambda: juliet(args.juliet, Path(work)/"juliet-wide", wide=True),
+                   "juliet-linked": lambda: juliet(args.juliet, Path(work)/"juliet-linked",
+                                                   wide=True, linked=True),
                    "projects": lambda: projects(args.root.resolve()),
                    "compatibility": lambda: compatibility(args.root.resolve()),
                    "history": lambda: history(args.root.resolve(), Path(work)),
@@ -310,7 +312,7 @@ def main():
                 display = percent(previous["groups"][name][key]) + " -> " + display
             metrics.append(f"{key} {display}")
             labelled = name in {"fixtures", "extensions", "bounds", "races", "juliet",
-                                "juliet-wide", "history"}
+                                "juliet-wide", "juliet-linked", "history"}
             if (key == "coverage" or labelled) and (value is None or value < minimum):
                 group["unmet_targets"].append(key)
                 failed |= args.gate

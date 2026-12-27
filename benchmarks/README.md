@@ -14,6 +14,8 @@ python3 benchmarks/run.py --suite juliet-wide --output build/wide-base.json
 python3 benchmarks/run.py --suite fixtures juliet --baseline build/baseline.json --output build/current.json
 python3 benchmarks/run.py --suite juliet-wide --baseline build/wide-base.json --output build/wide.json
 python3 benchmarks/race_pairs.py --binary build/base build/cppcatch --output build/race-pairs.json
+python3 benchmarks/run.py --suite juliet-linked --output build/linked.json
+python3 benchmarks/memory_pairs.py --binary build/base build/cppcatch --output build/memory-pairs.json
 python3 benchmarks/run.py --suite projects history --root ~/src --output build/projects.json
 python3 benchmarks/run.py --suite database --database build --output build/self.json
 python3 benchmarks/run.py --suite compatibility --root ~/src --output build/compatibility.json
@@ -36,6 +38,9 @@ python3 benchmarks/run.py --suite compatibility --root ~/src --output build/comp
   exception](https://eel.is/c++draft/class.mem.general) applies to struct
   members and cannot justify those reads. Inspect `units` by filename suffix
   and count incomplete controls separately, including the variant 34 controls.
+* `juliet-linked` scores the same units with Juliet's `io.c` on the command line,
+  so its print helpers have bodies. Real projects are analyzed this way. Keep
+  `juliet-wide` as the figure to compare with earlier phases.
 * `projects` uses four source files in local Triangulator and SP checkouts.
   `database` analyzes each distinct source in a compile database. These have
   no truth labels. `compatibility` checks Modern Exchange separately so an
@@ -70,6 +75,50 @@ where labelled, 95% precision and 90% recall. Each group records any
 
 `--jobs` measures several units at once. Compare verdicts from such a run, but
 take timings only from a run with one job.
+
+## Memory pairs
+
+`memory_pairs.py` scores 60 defects and 60 corrected copies for CC001, CC003,
+CC004, CC005, CC006 and CC009. AddressSanitizer runs every function and has to
+agree with the label. `--no-oracle` skips it, which is how CTest runs. A false
+alarm or fewer hits than `--minimum-hits` fails the run. `other rule` is the
+same defect under another code and does not count as a hit.
+
+The sample was written without access to the analyzer or its tests. The first
+result was 39 of 60 defects with 2 false alarms, against 23 with 2 false alarms
+before Phase 4. Some of its cases then guided fixes, so later results say
+nothing about unseen code. `NameCopiedToHeap` is a known silent miss, because
+the length of a `std::string` is not modelled.
+
+## Memory sweep
+
+`python3 benchmarks/memory_sweep.py` generates 32,333 functions and compares the
+verdicts with AddressSanitizer and the array bounds check. It takes up to
+five minutes. `--group` splits it into parts that can run side by side. Run it after changing the engine, the
+frontend or the library tables. A false alarm or a silent miss fails the run.
+
+A defect in a `partial` function is not a silent miss, so a group shows silent
+misses only where its functions can be `complete`. `input` and `checks` therefore
+take their numbers as parameters. The `index` group calls a function without a
+body for its number, which makes every one of its functions `partial`: it tests
+for false alarms, not for silent misses. An index with an unknown value in a
+`partial` function is counted as `unproven index`, because nothing
+says that a bad value occurs. The `ABSENT` list drops 128 programs whose search
+never succeeds and whose only defect sits behind a successful one. The runtime
+cannot confirm a defect in code that never runs.
+
+The `input`, `search`, `shared`, `parts` and `checks` groups were added after two
+reviews found false alarms that the first version had no group for. `checks`
+allocates after one check on a number or a length and releases after another. A
+leak that depends on two checks the analyzer cannot relate counts as
+`unsupported defect`: 24 of its 1,654 leaks do.
+
+## Number check
+
+`numbers_test [trials] [first seed]` compares `src/numbers.cpp` with every value
+of small types, with native 32-bit and 64-bit arithmetic, with every short text
+and with groups of related numbers. CTest runs 400 trials. After changing that
+file, run at least 20,000, split over several processes by the first seed.
 
 ## Race pairs
 
