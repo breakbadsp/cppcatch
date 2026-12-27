@@ -162,6 +162,8 @@ private:
   bool Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init);
   Object SharedCopy(const Lane &p_lane, ExprPtr p_init) const;
   Object Managed(const Lane &p_lane, ExprPtr p_handle) const;
+  Object ReturnedField(const Lane &p_lane, const FunctionDecl *p_fn, ExprPtr p_object,
+                       bool p_pointer) const;
   std::map<const Type *, int> types_;
   int step_{};
   bool atomic_{};
@@ -288,6 +290,41 @@ bool Builder::Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init)
   managed_[&p_var] = type;
   return true;
 }
+// Only a direct return of this object's field has no other effects to trace.
+Object Builder::ReturnedField(const Lane &p_lane, const FunctionDecl *p_fn, ExprPtr p_object,
+                              bool p_pointer) const
+{
+  const auto *method = dyn_cast_or_null<CXXMethodDecl>(p_fn);
+  const auto key = p_lane.Actual(Variable(p_object));
+  if (!method || method->isStatic() || method->isVirtual() || method->getNumParams() ||
+      !managed_.contains(key.base_) || key.field_ || key.index_ ||
+      method->getReturnType()->isPointerType() != p_pointer ||
+      (!p_pointer && !method->getReturnType()->isLValueReferenceType()))
+  {
+    return {};
+  }
+  const auto *body = dyn_cast_or_null<CompoundStmt>(method->getBody());
+  const auto *ret = body && body->size() == 1 ? dyn_cast<ReturnStmt>(body->body_front()) : nullptr;
+  const auto *value = ret && ret->getRetValue() ? ret->getRetValue()->IgnoreParens() : nullptr;
+  if (p_pointer)
+  {
+    const auto *address = dyn_cast_or_null<UnaryOperator>(value);
+    if (!address || address->getOpcode() != UO_AddrOf)
+    {
+      return {};
+    }
+    value = address->getSubExpr()->IgnoreParens();
+  }
+  const auto *member = dyn_cast_or_null<MemberExpr>(value);
+  const auto *field = member ? dyn_cast<FieldDecl>(member->getMemberDecl()) : nullptr;
+  const auto *record = managed_.at(key.base_)->getAsCXXRecordDecl();
+  if (!record || !field || !isa<CXXThisExpr>(member->getBase()->IgnoreParens()) ||
+      field->getParent() != record->getDefinition())
+  {
+    return {};
+  }
+  return {key.base_, field};
+}
 bool StandardMethod(const FunctionDecl *p_function)
 {
   const auto *method = dyn_cast_or_null<CXXMethodDecl>(p_function);
@@ -308,6 +345,10 @@ Object Builder::Pointee(const Lane &p_lane, ExprPtr p_pointer) const
     if (StandardMethod(fn) && fn->getIdentifier() && fn->getName() == "get" && !call->getNumArgs())
     {
       return Managed(p_lane, call->getImplicitObjectArgument());
+    }
+    if (!call->getNumArgs())
+    {
+      return ReturnedField(p_lane, fn, call->getImplicitObjectArgument(), true);
     }
   }
   const auto key = p_lane.Actual(Variable(p_pointer));
@@ -351,10 +392,11 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
     }
   }
   if (const auto *op = dyn_cast_or_null<CXXOperatorCallExpr>(expr);
-      op && op->getOperator() == OO_Star && op->getNumArgs() == 1 &&
-      StandardMethod(op->getDirectCallee()))
+      op && op->getOperator() == OO_Star && op->getNumArgs() == 1)
   {
-    return Managed(p_lane, op->getArg(0));
+    return StandardMethod(op->getDirectCallee())
+               ? Managed(p_lane, op->getArg(0))
+               : ReturnedField(p_lane, op->getDirectCallee(), op->getArg(0), false);
   }
   if (const auto *element = dyn_cast_or_null<ArraySubscriptExpr>(expr))
   {

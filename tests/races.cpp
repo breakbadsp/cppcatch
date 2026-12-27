@@ -1399,7 +1399,12 @@ void AliasConstructor()
 } // partial:unresolved smart pointer
 struct CustomAccess
 {
-  int value{};
+  int value{}, other{};
+  int *modify()
+  {
+    ++other;
+    return &value;
+  }
   int *get()
   {
     return &value;
@@ -1416,11 +1421,35 @@ void UserDefinedGet()
   auto *raw = object.get();
   std::jthread worker([&] { ++*raw; });
   ++owner->value;
-} // partial:unsupported helper result
+} // CC010
 void UserDefinedStar()
 {
   auto owner = std::make_shared<CustomAccess>();
   auto &object = *owner;
   std::jthread worker([&] { ++*object; });
   ++owner->value;
-} // partial:unresolved memory access
+} // CC010
+void AccessorDifferentField()
+{
+  auto owner = std::make_shared<CustomAccess>();
+  auto &object = *owner;
+  auto *raw = object.get();
+  std::jthread worker([&] { ++*raw; });
+  ++owner->other;
+} // ok
+void AccessorJoined()
+{
+  auto owner = std::make_shared<CustomAccess>();
+  auto &object = *owner;
+  std::jthread worker([&] { ++*object; });
+  worker.join();
+  ++owner->value;
+} // ok
+void AccessorWithEffects()
+{
+  auto owner = std::make_shared<CustomAccess>();
+  auto &object = *owner;
+  std::jthread worker([&] { ++owner->other; });
+  auto *raw = object.modify();
+  ++*raw;
+} // partial:unsupported helper result
