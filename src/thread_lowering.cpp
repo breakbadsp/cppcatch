@@ -167,6 +167,11 @@ private:
   std::map<const Type *, int> types_;
   int step_{};
   bool atomic_{};
+  // A local flag is constant only if no traced access can change its value.
+  std::set<int> flags_, writes_;
+  std::map<const VarDecl *, int> counters_;
+  void Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth);
+  void Loop(Lane &p_lane, const ForStmt &p_loop, int p_depth);
   std::set<const FunctionDecl *> active_;
   void Gap(const char *p_reason)
   {
@@ -365,6 +370,17 @@ Object Builder::Element(const Lane &p_lane, const ArraySubscriptExpr &p_expr)
   const auto *subscript = p_expr.getIdx();
   const auto index =
       subscript->isValueDependent() ? std::nullopt : subscript->getIntegerConstantExpr(*context_);
+  const auto counter = counters_.find(Variable(subscript));
+  if (array && array->getElementType()->isScalarType() && counter != counters_.end() &&
+      array->getSize().ugt(counter->second) && isa<DeclRefExpr, MemberExpr>(base))
+  {
+    auto key = Resolve(p_lane, base);
+    if (key != Object{} && !key.index_)
+    {
+      key.index_ = counter->second;
+      return key;
+    }
+  }
   if (!array || !array->getElementType()->isScalarType() || !index || index->isNegative() ||
       index->getActiveBits() > 64 || array->getSize().ule(index->getZExtValue()) ||
       !isa<DeclRefExpr, MemberExpr>(base))
@@ -500,6 +516,14 @@ void Builder::Record(const Lane &p_lane, Object p_object, SourceLocation p_at, b
   const auto *decl = p_object.field_ ? static_cast<const ValueDecl *>(p_object.field_) : base;
   Access access{At(p_at),     decl->getNameAsString(), Id(p_object), p_lane.id_, ++step_, p_write,
                 p_lane.locks_};
+  if (p_write)
+  {
+    writes_.insert(access.object_);
+    if (flags_.contains(access.object_))
+    {
+      return Gap("thread control flow");
+    }
+  }
   if (p_lane.call_.isValid())
   {
     access.call_ = At(p_lane.call_);
@@ -1085,6 +1109,114 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
     }
   }
 }
+// Only fold literal bounds and flags. A constexpr call can produce a
+// different value at runtime, even in an apparently constant expression.
+auto LiteralValue(ExprPtr p_expr, const ASTContext &p_context)
+{
+  return isa_and_nonnull<IntegerLiteral, CXXBoolLiteralExpr>(Unwrap(p_expr)) &&
+                 !p_expr->isValueDependent()
+             ? p_expr->getIntegerConstantExpr(p_context)
+             : std::nullopt;
+}
+void Builder::Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth)
+{
+  const auto *condition = p_branch.getCond();
+  if (!condition || p_branch.getInit() || p_branch.getConditionVariable() ||
+      condition->isValueDependent() || condition->HasSideEffects(*context_))
+  {
+    return Gap("thread control flow");
+  }
+  auto value = LiteralValue(condition, *context_);
+  if (!value)
+  {
+    const auto *var = Variable(condition);
+    if (!var || !var->hasLocalStorage() || !var->getType()->isBooleanType() ||
+        var->getType().isVolatileQualified() || !var->hasInit() ||
+        p_lane.Actual(var) != Object{var} || p_lane.IsPrivate(var))
+    {
+      return Gap("thread control flow");
+    }
+    const int id = Id({var});
+    if (writes_.contains(id))
+    {
+      return Gap("thread control flow");
+    }
+    flags_.insert(id);
+    value = LiteralValue(var->getInit(), *context_);
+    if (!value)
+    {
+      return Gap("thread control flow");
+    }
+    Walk(p_lane, condition, p_depth + 1);
+  }
+  const auto *chosen = value->isZero() ? p_branch.getElse() : p_branch.getThen();
+  if (isa_and_nonnull<ReturnStmt>(chosen))
+  {
+    return Gap("thread control flow");
+  }
+  Walk(p_lane, chosen, p_depth + 1);
+}
+// The induction variable may select an element, but its address must never
+// escape or its value change outside the increment.
+bool UsesOnlyAsIndex(const Stmt *p_stmt, const VarDecl *p_counter, int p_depth)
+{
+  if (!p_stmt)
+  {
+    return true;
+  }
+  if (p_depth >= 128 || isa<ReturnStmt, LambdaExpr>(p_stmt))
+  {
+    return false;
+  }
+  if (const auto *ref = dyn_cast<DeclRefExpr>(p_stmt))
+  {
+    return ref->getDecl() != p_counter;
+  }
+  if (const auto *index = dyn_cast<ArraySubscriptExpr>(p_stmt);
+      index && Variable(index->getIdx()) == p_counter)
+  {
+    return UsesOnlyAsIndex(index->getBase(), p_counter, p_depth + 1);
+  }
+  for (const auto *child : p_stmt->children())
+  {
+    if (!UsesOnlyAsIndex(child, p_counter, p_depth + 1))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+void Builder::Loop(Lane &p_lane, const ForStmt &p_loop, int p_depth)
+{
+  constexpr int kIterations = 64;
+  const auto *init = dyn_cast_or_null<DeclStmt>(p_loop.getInit());
+  const auto *var =
+      init && init->isSingleDecl() ? dyn_cast<VarDecl>(init->getSingleDecl()) : nullptr;
+  const auto *test = dyn_cast_or_null<BinaryOperator>(Unwrap(p_loop.getCond()));
+  const auto *step = dyn_cast_or_null<UnaryOperator>(Unwrap(p_loop.getInc()));
+  if (!var || !var->hasLocalStorage() || !var->hasInit() || var->getType().isVolatileQualified() ||
+      !var->getType()->isSpecificBuiltinType(BuiltinType::Int) || !test ||
+      test->getOpcode() != BO_LT || Variable(test->getLHS()) != var ||
+      !test->getLHS()->getType()->isSpecificBuiltinType(BuiltinType::Int) || !step ||
+      !step->isIncrementOp() || Variable(step->getSubExpr()) != var ||
+      !UsesOnlyAsIndex(p_loop.getBody(), var, 0))
+  {
+    return Gap("thread control flow");
+  }
+  const auto first = LiteralValue(var->getInit(), *context_);
+  const auto limit = LiteralValue(test->getRHS(), *context_);
+  if (!first || !limit || first->isNegative() || limit->isNegative() ||
+      limit->getSExtValue() - first->getSExtValue() > kIterations)
+  {
+    return Gap("thread control flow");
+  }
+  for (auto i = first->getSExtValue(); i < limit->getSExtValue() && trace_.gap_.empty(); ++i)
+  {
+    counters_[var] = static_cast<int>(i);
+    Walk(p_lane, p_loop.getBody(), p_depth + 1);
+  }
+  counters_.erase(var);
+}
 void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
 {
   if (!p_stmt || !trace_.gap_.empty())
@@ -1094,6 +1226,14 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
   if (++step_ > kMaxSteps || p_depth > 128)
   {
     return Gap("thread trace limit");
+  }
+  if (const auto *branch = dyn_cast<IfStmt>(p_stmt))
+  {
+    return Branch(p_lane, *branch, p_depth);
+  }
+  if (const auto *loop = dyn_cast<ForStmt>(p_stmt))
+  {
+    return Loop(p_lane, *loop, p_depth);
   }
   if (const auto *block = dyn_cast<CompoundStmt>(p_stmt))
   {

@@ -18,6 +18,7 @@ enum class Kind
   Plain = 0,
   Raw,
   Unique,
+  Vector,
   Shared,
   Weak,
   Borrow,
@@ -93,7 +94,8 @@ enum class Op
   // Compares a text with a literal. Zero means equal.
   Match,
   Expired,
-  LockWeak
+  LockWeak,
+  Vector
 };
 struct Instruction
 {
