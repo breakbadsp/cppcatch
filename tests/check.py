@@ -186,6 +186,99 @@ void Loop(int **unknown) {
         (8, "CC003"), (22, "CC003"), (37, "CC003"), (54, "CC003")], report
 
 
+def check_later_reference_writes(directory):
+    source = directory / "later.cpp"
+    source.write_text("""void Register(int **);
+void Known() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  v = new int(1);
+  delete v;
+  slot = new int(2);
+  delete v;
+}
+int *exposed;
+void Unknown(int **pp) {
+  int *&s = *pp;
+  exposed = new int(1);
+  delete exposed;
+  s = nullptr;
+  delete exposed;
+}
+void Reverse(int **pp) {
+  int *&slot = *pp;
+  slot = new int;
+  delete slot;
+  exposed = new int;
+  delete slot;
+}
+void KnownReverse() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  slot = new int(1);
+  delete slot;
+  v = new int(2);
+  delete slot;
+}
+void KnownCopy() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  v = new int;
+  auto *old = v;
+  delete v;
+  slot = new int;
+  delete old;
+}
+void Replace(int *&slot) {
+  slot = nullptr;
+}
+void ViaHelper(int **pp) {
+  int *&alias = *pp;
+  exposed = new int;
+  delete exposed;
+  Replace(alias);
+  delete exposed;
+}
+int count;
+void Unrelated(int **pp) {
+  int *&slot = *pp;
+  slot = new int;
+  delete slot;
+  count = 1;
+  delete slot;
+}
+void ExactAlias() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  slot = new int;
+  delete v;
+  delete slot;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    statuses = {f["name"]: (f["status"], f["reasons"]) for f in report["functions"]}
+    opaque = ("partial", ["opaque call"])
+    indirect = ("partial", ["indirect load"])
+    assert statuses == {
+        "Known": opaque, "KnownReverse": opaque, "KnownCopy": opaque, "ExactAlias": opaque,
+        "Unknown": indirect, "Reverse": indirect, "ViaHelper": indirect, "Unrelated": indirect,
+        "Replace": ("complete", []),
+    }, report
+    # A copied value stays stale. A scalar write cannot rebind a pointer. A known
+    # address still identifies its slot after a call that can replace the value.
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [
+        (46, "CC003"), (64, "CC003"), (73, "CC003")], report
+
+
 def check_cleanup(directory):
     source = directory / "order.cpp"
     source.write_text("""#include <cstdio>
@@ -222,4 +315,5 @@ with tempfile.TemporaryDirectory() as temp:
     check_return_trace(Path(temp))
     check_retained_slot(Path(temp))
     check_reference_gaps(Path(temp))
+    check_later_reference_writes(Path(temp))
     check_cleanup(Path(temp))
