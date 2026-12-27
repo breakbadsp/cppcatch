@@ -1212,3 +1212,89 @@ void WorkersShareLockedObject()
   second.join();
   int copy = s.count;
 } // ok
+void CopyBesideReference()
+{
+  int x = 0;
+  int &alias = x;
+  std::jthread worker([x, &alias] { alias = x + 1; });
+  ++x;
+} // CC010
+void CopyBesideReferenceHelper()
+{
+  int x = 0;
+  int &alias = x;
+  std::jthread worker([=, &alias] { Assign(alias, x); });
+  ++x;
+} // CC010
+void ReferenceToCopy()
+{
+  int x = 0;
+  std::jthread worker(
+      [x]() mutable
+      {
+        int &own = x;
+        AssignTwice(own);
+      });
+  ++x;
+} // ok
+// A by-copy capture of this reference still names the global inside the worker.
+void CopiedGlobalReference()
+{
+  int &alias = shared;
+  std::jthread worker([alias] { int copy = alias; });
+  ++shared;
+} // CC010
+void CopiedGlobalReferenceHelper()
+{
+  int &alias = shared;
+  std::jthread worker([alias] { ReadBoth(alias, 1); });
+  ++shared;
+} // CC010
+void InitCaptureOfReference()
+{
+  int &alias = shared;
+  std::jthread worker([copy = alias] { ReadBoth(copy, 1); });
+  ++shared;
+} // ok
+void ReferenceToWorkerLocal()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        int y = 0;
+        int &own = y;
+        ++own;
+        ++x;
+      });
+  ++x;
+} // CC010
+void ReferenceToWorkerLocalSafe()
+{
+  int x = 0;
+  std::jthread worker(
+      [&]
+      {
+        int y = 0;
+        const int &own = y;
+        ReadBoth(own, y);
+      });
+  ++x;
+} // ok
+void BumpValue(int value)
+{
+  int &own = value;
+  ++own;
+  ++shared;
+}
+void ReferenceToWorkerParameter()
+{
+  std::jthread worker(BumpValue, 1);
+  ++shared;
+} // CC010
+void ReferenceToHelperParameter()
+{
+  std::jthread worker([] { BumpValue(1); });
+  worker.join();
+  BumpValue(2);
+} // ok

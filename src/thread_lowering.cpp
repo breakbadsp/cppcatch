@@ -19,6 +19,7 @@ struct Object
   const VarDecl *base_{};
   const FieldDecl *field_{};
   std::optional<uint64_t> index_{};
+  bool copy_{}; // A by-copy capture shares its declaration with the original.
   auto operator<=>(const Object &) const = default;
 };
 constexpr size_t kMaxAccesses = 1024;
@@ -130,12 +131,17 @@ struct Lane
   bool constructing_{};
   SourceLocation call_; // Outermost call or construction that reached this code.
   const Stmt *helper_body_{};
-  std::set<const VarDecl *> private_;
+  std::set<Object> private_;
   std::map<const VarDecl *, Object> pointers_;
   std::set<const VarDecl *> local_mutexes_;
   Object Actual(const VarDecl *p_var) const
   {
     return aliases_.contains(p_var) ? aliases_.at(p_var) : Object{p_var};
+  }
+  bool IsPrivate(const VarDecl *p_var) const
+  {
+    const auto key = Actual(p_var);
+    return private_.contains({.base_ = key.base_, .copy_ = key.copy_});
   }
   std::map<const VarDecl *, int> threads_;
 };
@@ -266,7 +272,7 @@ Object Builder::Named(const Lane &p_lane, const VarDecl *p_var)
                        !p_var->hasGlobalStorage() && !p_lane.aliases_.contains(p_var);
   const bool per_thread =
       p_var && p_var->getTLSKind() != VarDecl::TLS_None && p_var == key.base_ && p_lane.id_;
-  return !p_var || unbound || per_thread || p_lane.private_.contains(key.base_) ? Object{} : key;
+  return !p_var || unbound || per_thread || p_lane.IsPrivate(p_var) ? Object{} : key;
 }
 Object Builder::Member(const Lane &p_lane, const MemberExpr &p_expr) const
 {
@@ -324,7 +330,7 @@ void Builder::AccessAt(Lane &p_lane, ExprPtr p_expr, bool p_write)
     const auto *var = Variable(p_expr);
     if ((name && isa<EnumConstantDecl>(name->getDecl())) ||
         (var && ((var->getTLSKind() != VarDecl::TLS_None && !var->getType()->isReferenceType()) ||
-                 p_lane.private_.contains(p_lane.Actual(var).base_))))
+                 p_lane.IsPrivate(var))))
     {
       return;
     }
@@ -418,21 +424,25 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
       {
         return Gap("unsupported capture");
       }
-      const auto *source = p_parent.Actual(Variable(expr)).base_;
-      if (p_parent.pointers_.contains(source))
-      {
-        const auto *key = capture.getCaptureKind() == LCK_ByRef ? source : var->getCanonicalDecl();
-        child.pointers_[key] = p_parent.pointers_.at(source);
-      }
-      if (capture.getCaptureKind() == LCK_ByRef)
-      {
-        child.aliases_[var->getCanonicalDecl()] = p_parent.Actual(Variable(expr));
-      }
-      else
+      const auto *name = var->getCanonicalDecl();
+      const auto source = p_parent.Actual(Variable(expr));
+      const bool copied = capture.getCaptureKind() != LCK_ByRef;
+      if (copied)
       {
         AccessAt(p_parent, expr, false);
-        child.aliases_.erase(var->getCanonicalDecl());
-        child.private_.insert(var->getCanonicalDecl());
+      }
+      // Naming a reference with a constant initializer always reaches its target,
+      // so the body never uses the copy.
+      const bool uses_copy = copied && !(var->getType()->isReferenceType() &&
+                                         var->isUsableInConstantExpressions(*context_));
+      if (p_parent.pointers_.contains(source.base_))
+      {
+        child.pointers_[uses_copy ? name : source.base_] = p_parent.pointers_.at(source.base_);
+      }
+      child.aliases_[name] = uses_copy ? Object{.base_ = name, .copy_ = true} : source;
+      if (uses_copy)
+      {
+        child.private_.insert(child.aliases_.at(name));
       }
     }
   }
@@ -474,7 +484,7 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
           Walk(p_parent, p_ctor.getArg(i + 1), 0);
         }
       }
-      child.private_.insert(param);
+      child.private_.insert({param});
       continue;
     }
     const auto *call = dyn_cast<CallExpr>(arg);
@@ -537,7 +547,7 @@ bool Builder::BindPointer(Lane &p_lane, Lane &p_frame, const ParmVarDecl &p_para
     p_frame.pointers_[&p_param] = target;
     Walk(p_lane, p_arg, p_depth + 1);
   }
-  p_frame.private_.insert(&p_param);
+  p_frame.private_.insert({&p_param});
   return p_frame.pointers_.at(&p_param) != Object{};
 }
 void Builder::BindArgument(Lane &p_lane, Lane &p_frame, const ParmVarDecl &p_param, ExprPtr p_arg,
@@ -568,13 +578,13 @@ void Builder::BindArgument(Lane &p_lane, Lane &p_frame, const ParmVarDecl &p_par
   if (temporary || !type->isReferenceType())
   {
     Walk(p_lane, value, p_depth + 1);
-    p_frame.private_.insert(&p_param);
+    p_frame.private_.insert({&p_param});
     return;
   }
   const auto *source = Variable(value);
-  if (source && p_lane.private_.contains(p_lane.Actual(source).base_))
+  if (source && p_lane.IsPrivate(source))
   {
-    p_frame.private_.insert(&p_param);
+    p_frame.private_.insert({&p_param});
     return;
   }
   const auto key = Resolve(p_lane, value);
@@ -815,7 +825,7 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
           Walk(p_lane, original, p_depth + 1);
           if (p_lane.id_ && !var->hasGlobalStorage())
           {
-            p_lane.private_.insert(var);
+            p_lane.private_.insert({var});
           }
           p_lane.aliases_[var] = {var}; // The reference is the only name of its temporary.
           continue;
@@ -824,10 +834,12 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
         if (target && p_lane.id_ && target->getTLSKind() != VarDecl::TLS_None &&
             !target->getType()->isReferenceType())
         {
-          p_lane.private_.insert(var);
+          p_lane.private_.insert({var});
           continue;
         }
-        const auto key = Resolve(p_lane, init);
+        // A reference to a worker's own variable stays private to that worker.
+        const auto key =
+            target && p_lane.IsPrivate(target) ? p_lane.Actual(target) : Resolve(p_lane, init);
         if (key == Object{})
         {
           return Gap("unresolved alias");
@@ -869,7 +881,7 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
       {
         if (p_lane.id_ && !var->hasGlobalStorage())
         {
-          p_lane.private_.insert(var);
+          p_lane.private_.insert({var});
         }
         Walk(p_lane, var->getInit(), p_depth + 1);
       }

@@ -86,6 +86,16 @@ or its tests. It stopped being held out once its first result was known, so
 write a new sample for the next claim about unseen code. The first result was
 11 of 24 races, against 1 of 24 before Phase 3.
 
+## Race sweep
+
+`python3 benchmarks/race_sweep.py` generates 4,640 functions from every
+combination of storage, reference or pointer form, capture list, worker access
+and parent access, then compares the verdicts with TSan. It takes about a
+minute. Run it after changing how `src/thread_lowering.cpp` identifies objects.
+It exists because hand-picked fixtures missed two capture defects in a row. A
+finding that TSan has not confirmed is rerun alone before it counts as a false
+alarm. It covers one shared `int` and no locks, joins or classes.
+
 ## Runtime cross-checks
 
 Run `python3 benchmarks/sanitizers.py` on a host with clang++, ASan and TSan.
