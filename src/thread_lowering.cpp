@@ -213,7 +213,13 @@ private:
 };
 Object Builder::Managed(const Lane &p_lane, ExprPtr p_handle) const
 {
-  const auto key = p_lane.Actual(Variable(p_handle));
+  const auto *var = Variable(p_handle);
+  if (!var || (StandardType(var->getType()) != "shared_ptr" &&
+               StandardType(var->getType()) != "unique_ptr"))
+  {
+    return {};
+  }
+  const auto key = p_lane.Actual(var);
   return managed_.contains(key.base_) && !key.field_ && !key.index_ ? key : Object{};
 }
 Object Builder::SharedCopy(const Lane &p_lane, ExprPtr p_init) const
@@ -282,18 +288,24 @@ bool Builder::Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init)
   managed_[&p_var] = type;
   return true;
 }
+bool StandardMethod(const FunctionDecl *p_function)
+{
+  const auto *method = dyn_cast_or_null<CXXMethodDecl>(p_function);
+  return method && method->getParent()->isInStdNamespace();
+}
 Object Builder::Pointee(const Lane &p_lane, ExprPtr p_pointer) const
 {
   const auto *expr = Unwrap(p_pointer);
   if (const auto *op = dyn_cast_or_null<CXXOperatorCallExpr>(expr);
-      op && op->getOperator() == OO_Arrow && op->getNumArgs() == 1)
+      op && op->getOperator() == OO_Arrow && op->getNumArgs() == 1 &&
+      StandardMethod(op->getDirectCallee()))
   {
     return Managed(p_lane, op->getArg(0));
   }
   if (const auto *call = dyn_cast_or_null<CXXMemberCallExpr>(expr))
   {
     const auto *fn = call->getMethodDecl();
-    if (fn && fn->getIdentifier() && fn->getName() == "get" && !call->getNumArgs())
+    if (StandardMethod(fn) && fn->getIdentifier() && fn->getName() == "get" && !call->getNumArgs())
     {
       return Managed(p_lane, call->getImplicitObjectArgument());
     }
@@ -339,7 +351,8 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
     }
   }
   if (const auto *op = dyn_cast_or_null<CXXOperatorCallExpr>(expr);
-      op && op->getOperator() == OO_Star && op->getNumArgs() == 1)
+      op && op->getOperator() == OO_Star && op->getNumArgs() == 1 &&
+      StandardMethod(op->getDirectCallee()))
   {
     return Managed(p_lane, op->getArg(0));
   }

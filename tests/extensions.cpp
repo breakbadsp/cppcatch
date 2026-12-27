@@ -2531,3 +2531,82 @@ int WeakPromotionThrows()
   std::shared_ptr<int> owner(observer);
   return *owner;
 } // skipped:throwing weak promotion
+int ResetThroughObserverPointer()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner;
+  auto *alias = &observer;
+  (*alias).reset();
+  auto hold = observer.lock();
+  owner.reset();
+  return *raw;
+} // CC001
+int ResetSelectedObserver(bool p_select)
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner, empty;
+  (p_select ? observer : empty).reset();
+  auto hold = observer.lock();
+  owner.reset();
+  return *raw;
+} // CC001
+int KeepSelectedObserver(bool p_select)
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner, other = owner;
+  (p_select ? observer : other).reset();
+  auto hold = (p_select ? other : observer).lock();
+  owner.reset();
+  return *raw;
+} // ok
+int LiveNullGroup()
+{
+  std::shared_ptr<int> owner(static_cast<int *>(nullptr));
+  std::weak_ptr<int> observer = owner;
+  auto *raw = new int(1);
+  delete raw;
+  return observer.expired() ? *raw : 0;
+} // ok
+int LastNullOwner()
+{
+  std::shared_ptr<int> owner;
+  int *empty = nullptr;
+  owner.reset(empty);
+  std::weak_ptr<int> observer = owner;
+  auto last = observer.lock();
+  owner.reset();
+  auto *raw = new int(1);
+  delete raw;
+  return !last && !observer.expired() ? *raw : 0;
+} // CC001
+int EmptyNullGroup()
+{
+  std::shared_ptr<int> owner(nullptr);
+  std::weak_ptr<int> observer = owner;
+  auto *raw = new int(1);
+  delete raw;
+  return observer.expired() ? *raw : 0;
+} // CC001
+int ResetThroughObserverArrow()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  std::weak_ptr<int> observer = owner;
+  auto *alias = &observer;
+  alias->reset();
+  auto hold = observer.lock();
+  owner.reset();
+  return *raw;
+} // CC001
+int ResetNullGroup()
+{
+  std::shared_ptr<int> owner(static_cast<int *>(nullptr));
+  std::weak_ptr<int> observer = owner;
+  owner.reset();
+  auto *raw = new int(1);
+  delete raw;
+  return observer.expired() ? *raw : 0;
+} // CC001

@@ -905,7 +905,7 @@ Slot Lower::CallResult(Slot p_out, const CallExpr &p_call, bool p_bind)
     }
     return p_out;
   }
-  if (!p_bind && (IsOwner(kind) || kind == Kind::Raw || kind == Kind::Borrow))
+  if (!p_bind && (IsOwner(kind) || kind == Kind::Weak || kind == Kind::Raw || kind == Kind::Borrow))
   {
     const auto slot = Fresh();
     Emit(Op::IndirectOwner, p_call.getExprLoc(), slot, p_out);
@@ -1994,7 +1994,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
     }
     const auto kind = Classify(expr->getType());
     if (p_bind && !addresses_.contains(slot) && !global_.contains(slot) &&
-        (IsOwner(kind) || kind == Kind::Raw || kind == Kind::Borrow))
+        (IsOwner(kind) || kind == Kind::Weak || kind == Kind::Raw || kind == Kind::Borrow))
     {
       const auto address = Fresh();
       Emit(Op::FieldAddress, at, address, 0, slot);
@@ -2114,7 +2114,8 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
     const auto value = ExprSlot(unary->getSubExpr(), false, unary->isIncrementDecrementOp());
     if (opcode == UO_Deref)
     {
-      if (!p_bind && IsOwner(Classify(unary->getType())))
+      if (!p_bind &&
+          (IsOwner(Classify(unary->getType())) || Classify(unary->getType()) == Kind::Weak))
       {
         Emit(Op::Use, at, 0, value);
         const auto slot = Fresh();
@@ -2309,6 +2310,17 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
   if (const auto *cond = dyn_cast<ConditionalOperator>(expr))
   {
     const auto kind = Classify(expr->getType());
+    if (kind == Kind::Weak && cond->isGLValue())
+    {
+      const auto slot = PointerSlot(cond);
+      if (!p_bind)
+      {
+        return slot;
+      }
+      const auto address = Fresh();
+      Emit(Op::FieldAddress, at, address, 0, slot);
+      return address;
+    }
     const auto out = Temp(kind);
     const auto no = Jump(Op::Branch, at, ExprSlot(cond->getCond()));
     Assign(out, ExprSlot(cond->getTrueExpr()), cond->getTrueExpr(), kind, at);
@@ -2482,6 +2494,10 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
     }
     auto &op = Emit(first->isXValue() || first->isPRValue() ? Op::Move : Op::Copy, at, out, source);
     op.kind_ = kind;
+    if (kind == Kind::Shared && (first->getType()->isPointerType() || args.slots_.size() > 1))
+    {
+      op.text_ = "adopt";
+    }
     op.family_ = p_ctor.getNumArgs() > 1 && !isa<CXXDefaultArgExpr>(p_ctor.getArg(1))
                      ? Family::C
                      : Deleter(p_ctor.getType());
@@ -2594,8 +2610,16 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   const auto kind = Classify(p_call.getType());
   const auto *member = dyn_cast<CXXMemberCallExpr>(&p_call);
   const auto *object = member ? member->getImplicitObjectArgument() : nullptr;
-  const auto receiver = object ? ExprSlot(object) : 0;
-  const auto owner_type = object ? Classify(Strip(object)->getType()) : Kind::Plain;
+  auto receiver = object ? ExprSlot(object) : 0;
+  auto owner_type = object ? Classify(Strip(object)->getType()) : Kind::Plain;
+  if (owner_type == Kind::Raw && Classify(Strip(object)->getType()->getPointeeType()) == Kind::Weak)
+  {
+    const auto address = receiver;
+    receiver = Fresh();
+    Emit(Op::Use, at, 0, address);
+    Emit(Op::IndirectOwner, at, receiver, address);
+    owner_type = Kind::Weak;
+  }
   const auto *method = dyn_cast_or_null<CXXMethodDecl>(callee);
   const bool record_receiver =
       owner_type == Kind::Plain ||
@@ -2946,6 +2970,10 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
         auto &op = Emit(Op::Reset, at, receiver, first);
         op.kind_ = owner_type;
         op.family_ = Deleter(Strip(object)->getType());
+        if (owner_type == Kind::Shared && first)
+        {
+          op.text_ = "adopt";
+        }
         return 0;
       }
       if (name == "swap")

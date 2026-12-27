@@ -658,6 +658,14 @@ void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instructi
     p_value.shared_ = p_op.kind_ == Kind::Shared;
     Remember(block, p_op.at_, p_op.op_ == Op::Move ? "ownership moved" : "ownership acquired");
   }
+  else if (p_op.text_ == "adopt" && p_value.integer_ == 0)
+  {
+    // shared_ptr<T>(static_cast<T *>(nullptr)) owns a control block, even
+    // though get() is null. The nullptr_t overload creates an empty handle.
+    p_value.group_ = p_state.next_group_++;
+    p_value.owns_ = true;
+    p_value.shared_ = true;
+  }
   p_state.slots_[p_slot] = p_value;
   if (old.owns_)
   {

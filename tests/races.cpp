@@ -1397,3 +1397,30 @@ void AliasConstructor()
   std::jthread worker([&] { ++*alias; });
   ++state->done;
 } // partial:unresolved smart pointer
+struct CustomAccess
+{
+  int value{};
+  int *get()
+  {
+    return &value;
+  }
+  int &operator*()
+  {
+    return value;
+  }
+};
+void UserDefinedGet()
+{
+  auto owner = std::make_shared<CustomAccess>();
+  auto &object = *owner;
+  auto *raw = object.get();
+  std::jthread worker([&] { ++*raw; });
+  ++owner->value;
+} // partial:unsupported helper result
+void UserDefinedStar()
+{
+  auto owner = std::make_shared<CustomAccess>();
+  auto &object = *owner;
+  std::jthread worker([&] { ++*object; });
+  ++owner->value;
+} // partial:unresolved memory access
