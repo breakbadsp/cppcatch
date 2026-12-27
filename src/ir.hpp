@@ -84,7 +84,13 @@ enum class Op
   CopyText,
   Format,
   Read,
-  Alias
+  Alias,
+  // Forms a view and says how long it is.
+  View,
+  // A new string of the same length as its source.
+  SameLength,
+  // Compares a text with a literal. Zero means equal.
+  Match
 };
 struct Instruction
 {

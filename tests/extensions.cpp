@@ -6,6 +6,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 void Observe(int);
 void ScalarLeak()
 {
@@ -1730,3 +1731,496 @@ void ReleaseOnShiftedFlag(unsigned p_flags)
     delete value;
   }
 } // partial:related conditions
+// Each defect below has a control that differs only in the fact the finding needs.
+void ViewReplaced(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  p_text = std::string_view();
+  if (p_text.empty())
+  {
+    delete value;
+  }
+} // CC003
+void ViewKept(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  const std::string_view copy = p_text;
+  if (copy.empty())
+  {
+    delete value;
+  }
+} // ok
+void ViewCutShorter(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (p_text.size() > 3)
+  {
+    delete value;
+  }
+  p_text = p_text.substr(0, 2);
+  if (p_text.size() <= 3)
+  {
+    delete value;
+  }
+} // CC003
+void ViewCutNotEmpty(std::string_view p_text)
+{
+  int *value = new int(1);
+  if (p_text.empty())
+  {
+    delete value;
+  }
+  p_text = p_text.substr(0, 4);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+} // ok
+void MovedText(std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  const std::string taken = std::move(p_text);
+  if (p_text.empty())
+  {
+    delete value;
+  }
+} // partial:related conditions+CC003
+void MovedTextTarget(std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  const std::string taken = std::move(p_text);
+  if (taken.empty())
+  {
+    delete value;
+  }
+} // ok
+int UnsignedDifference(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return 3 - index < 9 ? data[index] : 0;
+} // CC009
+int UnsignedDifferenceSafe(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return 3 - index < 4 ? data[index] : 0;
+} // ok
+int UnsignedProduct(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index * 4 < 16 ? data[index] : 0;
+} // CC009
+int UnsignedProductSafe(const char *p_text)
+{
+  int data[4] = {};
+  const unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index < 100 && index * 4 < 16 ? data[index] : 0;
+} // ok
+void WideDifference(std::size_t p_count)
+{
+  int *value = new int(1);
+  if (p_count <= 10)
+  {
+    delete value;
+    return;
+  }
+  if (10 - p_count > 100)
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void WideDifferenceSafe(std::size_t p_count)
+{
+  int *value = new int(1);
+  if (10 - p_count <= 10)
+  {
+    delete value;
+  }
+  if (p_count > 10)
+  {
+    delete value;
+  }
+} // partial:related conditions
+void NegativeAsSize(int p_count)
+{
+  int *value = new int(1);
+  if (p_count >= 0)
+  {
+    delete value;
+    return;
+  }
+  if (static_cast<std::size_t>(p_count) > 100)
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void NegativeAsSizeSafe(int p_count)
+{
+  int *value = new int(1);
+  if (static_cast<std::size_t>(p_count) <= INT32_MAX)
+  {
+    delete value;
+  }
+  if (p_count < 0)
+  {
+    delete value;
+  }
+} // partial:related conditions
+int EvenIndex(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index % 2 == 0 ? data[index] : 0;
+} // CC009
+int EvenIndexSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index % 2 == 0 && index >= 0 && index < 4 ? data[index] : 0;
+} // ok
+struct Label
+{
+  char text_[8];
+  int count_;
+};
+void ReplacedRecord()
+{
+  Label small{"ab", 1};
+  const Label large{"abcdefg", 1};
+  small = large;
+  char copy[4];
+  std::strcpy(copy, small.text_);
+} // CC009
+void ReplacedRecordSafe()
+{
+  Label large{"abcdefg", 1};
+  const Label small{"ab", 1};
+  large = small;
+  char copy[4];
+  std::strcpy(copy, large.text_);
+} // ok
+int MagnitudeBelow(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index >= 0 && index <= 5 && std::abs(index) >= 1 ? data[index - 1] : 0;
+} // CC009
+int MagnitudeBelowSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  return index >= 0 && index <= 4 && std::abs(index) >= 1 ? data[index - 1] : 0;
+} // ok
+void TextAndLength(const char *p_text)
+{
+  int *value = new int(1);
+  if (*p_text)
+  {
+    delete value;
+  }
+  if (std::strlen(p_text) != 1)
+  {
+    delete value;
+  }
+} // partial:unknown string length+CC003
+void TextOrLength(const char *p_text)
+{
+  int *value = new int(1);
+  if (!*p_text)
+  {
+    delete value;
+  }
+  if (std::strlen(p_text) > 0)
+  {
+    delete value;
+  }
+} // partial:unknown string length
+void MaskAndRemainder(unsigned p_flags)
+{
+  int *value = new int(1);
+  if (p_flags % 4 != 0)
+  {
+    delete value;
+    return;
+  }
+  if (!(p_flags & 1))
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void MaskOrRemainder(unsigned p_flags)
+{
+  int *value = new int(1);
+  if (p_flags % 4 == 0)
+  {
+    delete value;
+  }
+  if (p_flags & 3)
+  {
+    delete value;
+  }
+} // ok
+void EmptyOrLiteral(const std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  if (p_text == "a")
+  {
+    *value = 2;
+  }
+  if (p_text.empty())
+  {
+    delete value;
+  }
+} // CC001
+void EmptyOrEqual(const std::string &p_text)
+{
+  int *value = new int(1);
+  if (!p_text.empty())
+  {
+    delete value;
+  }
+  if (p_text == "")
+  {
+    delete value;
+  }
+} // ok
+void OddOnlyPositive(int p_number)
+{
+  int *value = new int(1);
+  if (p_number % 2 == 0)
+  {
+    delete value;
+  }
+  if (p_number % 2 == 1)
+  {
+    delete value;
+  }
+} // CC006
+void OddEitherSign(int p_number)
+{
+  int *value = new int(1);
+  if (p_number % 2 == 0)
+  {
+    delete value;
+  }
+  if (p_number % 2 == 1 || p_number % 2 == -1)
+  {
+    delete value;
+  }
+} // ok
+struct Turns
+{
+  unsigned count_ : 2;
+};
+void NarrowCounterWraps()
+{
+  int *value = new int(1);
+  Turns turns{3};
+  ++turns.count_;
+  delete value;
+  if (turns.count_ == 0)
+  {
+    delete value;
+  }
+} // CC003
+void NarrowCounterFits()
+{
+  int *value = new int(1);
+  Turns turns{2};
+  ++turns.count_;
+  delete value;
+  if (turns.count_ == 0)
+  {
+    delete value;
+  }
+} // ok
+void PointersCopied()
+{
+  int *from[2] = {new int(1), new int(2)};
+  int *to[2];
+  std::memcpy(to, from, sizeof(from));
+  delete to[0];
+  delete to[1];
+  delete from[1];
+} // CC003
+void PointersCopiedSafe()
+{
+  int *from[2] = {new int(1), new int(2)};
+  int *to[2];
+  std::memcpy(to, from, sizeof(from));
+  delete to[0];
+  delete to[1];
+} // ok
+void InputOffset(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  if (index < 4)
+  {
+    *(data + index) = 1;
+  }
+} // CC009
+void InputOffsetSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  if (index >= 0 && index < 4)
+  {
+    *(data + index) = 1;
+  }
+} // ok
+void InputOffsetBack(const char *p_text)
+{
+  int data[4] = {};
+  int *last = data + 3;
+  const int index = std::atoi(p_text);
+  if (index >= 0 && index <= 4)
+  {
+    last -= index;
+    *last = 1;
+  }
+} // CC009
+void InputOffsetBackSafe(const char *p_text)
+{
+  int data[4] = {};
+  int *last = data + 3;
+  const int index = std::atoi(p_text);
+  if (index >= 0 && index < 4)
+  {
+    last -= index;
+    *last = 1;
+  }
+} // ok
+void InputSize(const char *p_text)
+{
+  char data[16];
+  const int size = std::atoi(p_text);
+  if (size <= 16)
+  {
+    std::memset(data, 1, size);
+  }
+} // CC009
+void InputSizeSafe(const char *p_text)
+{
+  char data[16];
+  const int size = std::atoi(p_text);
+  if (size >= 0 && size <= 16)
+  {
+    std::memset(data, 1, size);
+  }
+} // ok
+void InputPadding(const char *p_text)
+{
+  char data[16];
+  const unsigned size = std::strtoul(p_text, nullptr, 10);
+  if (size <= 17)
+  {
+    std::strncpy(data, "a", size);
+  }
+} // CC009
+void InputPaddingSafe(const char *p_text)
+{
+  char data[16];
+  const unsigned size = std::strtoul(p_text, nullptr, 10);
+  if (size <= 16)
+  {
+    std::strncpy(data, "a", size);
+  }
+} // ok
+void InputLoop(const char *p_text)
+{
+  int data[4] = {};
+  const int count = std::atoi(p_text);
+  if (count > 0 && count <= 4)
+  {
+    for (int i = 0; i <= count; ++i)
+    {
+      data[i] = 1;
+    }
+  }
+} // CC009
+void InputLoopSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int count = std::atoi(p_text);
+  if (count > 0 && count <= 4)
+  {
+    for (int i = 0; i < count; ++i)
+    {
+      data[i] = 1;
+    }
+  }
+} // ok
+void WideTypeTwice(unsigned __int128 p_number)
+{
+  int *value = new int(1);
+  if (p_number == 0)
+  {
+    delete value;
+  }
+  delete value;
+} // CC003
+void WideTypeOnce(__int128 p_number)
+{
+  int *value = new int(1);
+  if (p_number > 5)
+  {
+    delete value;
+  }
+  if (p_number <= 5)
+  {
+    delete value;
+  }
+} // ok
+void WideTypeRelated(__int128 p_number)
+{
+  int *value = new int(1);
+  if (p_number + 1 > 5)
+  {
+    delete value;
+  }
+  if (p_number <= 4)
+  {
+    delete value;
+  }
+} // partial:related conditions
+int RealCheck(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  const double real = index;
+  return real >= 0 && real < 4 ? data[index] : 0;
+} // partial:related conditions
+int RealCheckAfter(const char *p_text)
+{
+  int data[4] = {};
+  const int index = std::atoi(p_text);
+  const int value = data[index];
+  const double real = index;
+  return real >= 0 && real < 4 ? value : 0;
+} // CC009

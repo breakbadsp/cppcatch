@@ -70,13 +70,17 @@ byte offset and access width with the size of a modeled array or allocation,
 including C string, formatting and scanning calls whose text length is known.
 Forming a one-past address is allowed. An index that comes from outside the
 program through `atoi`, `strtol` and their relatives, or through a number read
-by `scanf`, is reported when a check leaves values that are out of range. Other
+by `scanf`, is reported when the checks leave a value that is out of range. The
+same holds for a pointer offset and for the size of a `memset`, `memcpy` or
+`strncpy`. Checks follow C++ arithmetic, including wraparound and conversions,
+and a report needs one value that passes every check on its path. Other
 unknown sizes and indices can go unchecked even in a completed function. That
-includes parameters, a sum of two inputs, the length of a `std::string` and
-results of `getchar`, `read`, `fread` and `snprintf` with `%s`. A check that the
-analyzer cannot turn into a range, such as a mask, counts as a sufficient check.
-A path that depends on how two unknown numbers relate gets no CC009, because a
-buffer size and an index from it may never occur together. The function is `partial`.
+includes parameters, the length of a `std::string` and results of `getchar`,
+`read`, `fread` and `snprintf` with `%s`. A path that depends on how two unknown
+numbers relate, or an index computed from an input and another unknown number,
+gets no CC009. The function is `partial`. A check on a floating-point number or
+in a type wider than 64 bits is not followed. It also prevents a CC009 and leaves
+the function `partial`.
 
 **CC010** reports a possible race with both access locations and the worker
 launch sites. It looks for overlapping accesses to the same scalar or field

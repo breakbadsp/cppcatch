@@ -195,6 +195,8 @@ void Linker::Separate()
     }
   }
 }
+// An operation on floating-point numbers. Only what its result depends on is known.
+constexpr const char *kReal = "real";
 class Lower final
 {
 public:
@@ -305,6 +307,10 @@ private:
   Slot LowerCall(const CallExpr &p_call, bool p_bind);
   Slot Construct(const CXXConstructExpr &p_ctor);
   Slot Binary(const BinaryOperator &p_expr);
+  void FitBitField(const Expr &p_target);
+  [[nodiscard]] std::optional<std::string> NarrowLiteral(const Expr &p_expr) const;
+  std::optional<Slot> Match(const Expr &p_left, Slot p_first, const Expr &p_right, Slot p_second,
+                            SourceLocation p_at);
   int Bytes(QualType p_type) const;
   Slot Local(SourceLocation p_at, Family p_family, bool p_temp = false, int p_bytes = 0);
   Slot Temp(Kind p_kind);
@@ -367,8 +373,8 @@ Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slo
       "store",     "load",       "field-address", "indirect-owner", "terminate",   "stack-allocate",
       "multiply",  "convert",    "compound",      "clobber",        "complement",  "length",
       "construct", "text",       "fill",          "copy-text",      "format",      "read",
-      "alias"};
-  static_assert(std::size(kNames) == std::to_underlying(Op::Alias) + 1);
+      "alias",     "view",       "same-length",   "match"};
+  static_assert(std::size(kNames) == std::to_underlying(Op::Match) + 1);
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -981,15 +987,20 @@ void Lower::Declare(const VarDecl &p_decl)
   }
   else if (kind == Kind::String || type->isArrayType())
   {
+    Slot source{};
     if (init && kind == Kind::String)
     {
-      const auto source = ExprSlot(init);
+      source = ExprSlot(init);
       Emit(Op::Use, at, 0, source);
     }
     slots_[&p_decl] = global && type->isArrayType()
                           ? Array(p_decl, at)
                           : Local(at, global ? Family::Static : Family::Stack, false,
                                   type->isArrayType() ? Bytes(type) : 0);
+    if (source)
+    {
+      Emit(Op::SameLength, at, 0, slots_[&p_decl], source).kind_ = kind;
+    }
     // A mutable static array may have changed since it was initialized.
     if (type->isArrayType() && init && (!global || type.isConstant(*context_)))
     {
@@ -1534,6 +1545,46 @@ void Lower::Convert(Slot p_out, Slot p_in, QualType p_type, SourceLocation p_at,
              : p_type->isSignedIntegerOrEnumerationType() ? "signed"
                                                           : "unsigned";
 }
+// A bit-field keeps only its own bits of the conversion that was just emitted.
+void Lower::FitBitField(const Expr &p_target)
+{
+  if (const auto *field = p_target.getSourceBitField(); field && !p_target.isValueDependent())
+  {
+    fn_->code_.back().number_ = static_cast<int>(field->getBitWidthValue());
+  }
+}
+// The characters of a narrow literal before its first terminator.
+std::optional<std::string> Lower::NarrowLiteral(const Expr &p_expr) const
+{
+  const auto *literal = dyn_cast<StringLiteral>(Strip(&p_expr));
+  if (!literal || literal->getCharByteWidth() != 1)
+  {
+    return std::nullopt;
+  }
+  const auto text = literal->getBytes();
+  return text.substr(0, text.find('\0')).str();
+}
+// Compares a text with a literal, or gives nothing when neither side is one.
+std::optional<Slot> Lower::Match(const Expr &p_left, Slot p_first, const Expr &p_right,
+                                 Slot p_second, SourceLocation p_at)
+{
+  const auto left = NarrowLiteral(p_left), right = NarrowLiteral(p_right);
+  const auto &text = left ? p_right : p_left;
+  auto kind = Classify(Strip(&text)->getType());
+  if (Strip(&text)->getType()->isArrayType())
+  {
+    kind = Kind::Raw;
+  }
+  if (left.has_value() == right.has_value() || kind == Kind::Plain || IsOwner(kind))
+  {
+    return std::nullopt;
+  }
+  const auto out = Fresh();
+  auto &op = Emit(Op::Match, p_at, out, left ? p_second : p_first);
+  op.kind_ = kind;
+  op.text_ = left ? *left : *right;
+  return out;
+}
 Slot Lower::Binary(const BinaryOperator &p_expr)
 {
   const auto at = p_expr.getOperatorLoc();
@@ -1568,7 +1619,8 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
       return Unknown(at);
     }
     auto &op = Emit(Op::Compound, at, left, left, right);
-    op.text_ = p_expr.getOpcodeStr().str();
+    const bool real = lhs->getType()->isFloatingType() || rhs->getType()->isFloatingType();
+    op.text_ = real ? kReal : p_expr.getOpcodeStr().str();
     op.domain_ = Domain(lhs->getType());
     op.right_domain_ = Domain(rhs->getType());
     if (lhs->getType()->isPointerType())
@@ -1579,6 +1631,7 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     else if (lhs->getType()->isIntegerType())
     {
       Convert(left, left, lhs->getType(), at);
+      FitBitField(*lhs);
     }
     return left;
   }
@@ -1613,10 +1666,10 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
         !references_.contains(left))
     {
       Assign(left, right, rhs, Classify(lhs->getType()), at);
-      if (const auto *field = lhs->getSourceBitField())
+      if (lhs->getSourceBitField())
       {
         Convert(left, left, lhs->getType(), at);
-        fn_->code_.back().number_ = static_cast<int>(field->getBitWidthValue());
+        FitBitField(*lhs);
       }
     }
     else
@@ -1689,6 +1742,12 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     return out;
   }
   const auto right = ExprSlot(rhs);
+  if (lhs->getType()->isFloatingType() || rhs->getType()->isFloatingType())
+  {
+    const auto out = Fresh();
+    Emit(Op::Compound, at, out, left, right).text_ = kReal;
+    return out;
+  }
   if (p_expr.isComparisonOp() && lhs->getType()->isIntegerType() && rhs->getType()->isIntegerType())
   {
     const auto out = Fresh();
@@ -1986,8 +2045,16 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
             -static_cast<int>(number->getValue().getLimitedValue());
         return out;
       }
-      ExprSlot(unary->getSubExpr());
-      return Unknown(at);
+      const auto source = ExprSlot(unary->getSubExpr());
+      if (!unary->getType()->isIntegerType() && !unary->getType()->isFloatingType())
+      {
+        return Unknown(at);
+      }
+      const auto zero = Constant(at, 0), out = Fresh();
+      auto &op = Emit(Op::Compound, at, out, zero, source);
+      op.text_ = unary->getType()->isIntegerType() ? "-=" : kReal;
+      op.domain_ = op.right_domain_ = Domain(unary->getType());
+      return out;
     }
     const auto value = ExprSlot(unary->getSubExpr(), false, unary->isIncrementDecrementOp());
     if (opcode == UO_Deref)
@@ -2052,6 +2119,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
       if (unary->getType()->isIntegerType())
       {
         Convert(value, value, unary->getType(), at);
+        FitBitField(*unary->getSubExpr());
       }
       return result;
     }
@@ -2279,11 +2347,34 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
     {
       Emit(Op::Use, at, 0, source);
     }
-    return Local(at, Family::Stack, true);
+    const auto out = Local(at, Family::Stack, true);
+    if (const auto from = first ? Classify(first->getType()) : Kind::Plain;
+        args.slots_.size() == 1 && from == Kind::String)
+    {
+      Emit(Op::SameLength, at, 0, out, source).kind_ = from;
+      if (p_ctor.getConstructor()->isMoveConstructor())
+      {
+        // What the old string holds now is unspecified.
+        Emit(Op::Clobber, at, 0, source);
+      }
+    }
+    return out;
   }
   if (kind == Kind::Borrow)
   {
-    return Use(source, at, true);
+    const auto from = first ? Classify(first->getType()) : Kind::Plain;
+    if (from == Kind::Borrow && args.slots_.size() == 1)
+    {
+      return Use(source, at, true);
+    }
+    const auto out = Fresh();
+    const bool counted = args.slots_.size() == 2 && p_ctor.getArg(1)->getType()->isIntegerType();
+    const bool text = args.slots_.size() == 1 && from == Kind::Raw &&
+                      Bytes(first->getType()->getPointeeType()) == 1;
+    auto &op = Emit(Op::View, at, out, source, counted ? args.slots_[1] : 0);
+    op.text_ = !first ? "empty" : counted ? "counted" : text ? "whole" : "part";
+    op.kind_ = from;
+    return out;
   }
   if (IsOwner(kind))
   {
@@ -2399,6 +2490,11 @@ void Lower::Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoTy
     return;
   }
   p_args.slots_.push_back(ExprSlot(p_arg));
+  if (writable && Classify(type) == Kind::Borrow)
+  {
+    // The callee can make the view look at something else.
+    p_args.mutable_pointers_.push_back(p_args.slots_.back());
+  }
   if (writable && type.getNonReferenceType()->isArithmeticType())
   {
     p_args.mutable_scalars_.push_back(p_args.slots_.back());
@@ -2575,13 +2671,19 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
         const auto type = Strip(p_call.getArg(0))->getType();
         write.length_ = type->isPointerType() ? Bytes(type->getPointeeType()) : 0;
       }
-      const auto dest = Strip(p_call.getArg(0))->getType();
-      const auto src = Strip(p_call.getArg(1))->getType();
-      if (!fill && dest->isPointerType() && dest->getPointeeType()->isPointerType() &&
-          src->isPointerType() && src->getPointeeType()->isPointerType())
+      const auto element = [&](unsigned p_index)
+      {
+        const auto type = Strip(p_call.getArg(p_index))->getType();
+        const auto *array = context_->getAsArrayType(type);
+        return array                   ? array->getElementType()
+               : type->isPointerType() ? type->getPointeeType()
+                                       : QualType{};
+      };
+      const auto to = element(0), from = element(1);
+      if (!fill && !to.isNull() && to->isPointerType() && !from.isNull() && from->isPointerType())
       {
         write.b_ = second;
-        write.bytes_ = Bytes(dest->getPointeeType());
+        write.bytes_ = Bytes(to);
       }
       auto &text = Emit(fill ? Op::Fill : Op::CopyText, at, 0, first, second);
       text.extent_ = fill ? args[2] : bytes;
@@ -2684,6 +2786,18 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
           op->getOperator() == OO_EqualEqual ? "==" : "!=";
       return out;
     }
+    if (standard && args.size() == 2 &&
+        (op->getOperator() == OO_EqualEqual || op->getOperator() == OO_ExclaimEqual))
+    {
+      if (const auto match = Match(*op->getArg(0), first, *op->getArg(1), second, at))
+      {
+        Emit(Op::Use, at, 0, first);
+        Emit(Op::Use, at, 0, second);
+        const auto out = Fresh();
+        Emit(Op::Test, at, out, *match).text_ = op->getOperator() == OO_EqualEqual ? "==" : "!=";
+        return out;
+      }
+    }
     if (IsOwner(lhs) || lhs == Kind::Borrow || lhs == Kind::String)
     {
       if (op->getOperator() == OO_Equal && args.size() == 2)
@@ -2754,7 +2868,25 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
     {
       if (name == "data" || name == "c_str" || kind == Kind::Borrow)
       {
-        return Use(receiver, at, true);
+        const auto out = Fresh();
+        auto &op = Emit(Op::View, at, out, receiver);
+        op.kind_ = owner_type;
+        op.text_ = kind == Kind::Borrow && owner_type == Kind::String ? "whole" : "part";
+        if (name == "substr" && owner_type == Kind::Borrow && !args.empty())
+        {
+          op.text_ = "cut";
+          op.b_ = first;
+          op.extent_ =
+              p_call.getNumArgs() > 1 && !isa<CXXDefaultArgExpr>(p_call.getArg(1)) ? second : 0;
+        }
+        return out;
+      }
+      if (owner_type == Kind::Borrow && method && !method->isConst())
+      {
+        // It keeps looking at the same text, but not at the same part.
+        auto &op = Emit(Op::View, at, receiver, receiver, first);
+        op.kind_ = owner_type;
+        op.text_ = name == "remove_prefix" || name == "remove_suffix" ? "cut" : "part";
       }
       if (name == "front" || name == "back" || name == "at")
       {
@@ -2763,14 +2895,18 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       if (name == "size" || name == "length")
       {
         const auto out = Fresh();
-        Emit(Op::Unknown, at, out, receiver).text_ = "length";
+        auto &op = Emit(Op::Unknown, at, out, receiver);
+        op.text_ = "length";
+        op.kind_ = owner_type;
         return out;
       }
       if (name == "empty")
       {
         const auto length = Fresh();
         const auto out = Fresh();
-        Emit(Op::Unknown, at, length, receiver).text_ = "length";
+        auto &size = Emit(Op::Unknown, at, length, receiver);
+        size.text_ = "length";
+        size.kind_ = owner_type;
         auto &op = Emit(Op::Test, at, out, length);
         op.text_ = "==";
         op.number_ = 0;
@@ -3133,6 +3269,13 @@ std::optional<Slot> Lower::LibraryCall(const CallExpr &p_call, const std::vector
   if (rule->result_ != LibraryResult::Unrelated)
   {
     return Alias(p_args[0], rule->result_ == LibraryResult::Same ? "same" : "inside", true, at);
+  }
+  if (LibraryName(*callee) == "strcmp")
+  {
+    if (const auto match = Match(*p_call.getArg(0), p_args[0], *p_call.getArg(1), p_args[1], at))
+    {
+      return *match;
+    }
   }
   return result(rule->input_result_);
 }

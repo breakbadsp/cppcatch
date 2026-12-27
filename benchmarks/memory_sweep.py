@@ -8,6 +8,10 @@ pointer that a library function found in a string. The shared group changes a gl
 array in one function and uses it in another. The parts group ends and replaces one
 member of an object. The checks group allocates after one check on a number or a
 length and releases after another. Only these generated programs are built and run.
+
+The input and checks groups receive their values as parameters. A call without a
+visible body would make every one of their functions partial, and a partial function
+can never count as a silent miss.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -130,25 +134,26 @@ ARRAY = {"stack": ("int a[4]{};", ""), "heap": ("int *a = new int[4]();", "delet
          "member": ("struct { int a[4]; } o{}; int *a = o.a;", ""),
          "heap member": ("struct O { int a[4]; }; O *o = new O{}; int *a = o->a;", "delete o;")}
 INPUT = {
-    "atoi": "int n = atoi(Word());", "strtol": "long n = strtol(Word(), nullptr, 10);",
-    "strtoul": "size_t n = strtoul(Word(), nullptr, 10);",
-    "sscanf": 'int n; if (sscanf(Word(), "%d", &n) != 1) return;',
-    "unsigned sscanf": 'unsigned n; if (sscanf(Word(), "%u", &n) != 1) return;',
+    "atoi": "int n = atoi(word);", "strtol": "long n = strtol(word, nullptr, 10);",
+    "strtoul": "size_t n = strtoul(word, nullptr, 10);",
+    "sscanf": 'int n; if (sscanf(word, "%d", &n) != 1) return;',
+    "unsigned sscanf": 'unsigned n; if (sscanf(word, "%u", &n) != 1) return;',
 }
 INPUT_GUARD = GUARD + ["if (n >= 0 && n < sizeof(int[4]) / sizeof(int))", "if ((unsigned)n < 4)",
                        "if ((size_t)n >= 4) return;", "size_t u = n; if (u < 4)", "if (n == 0)",
-                       "switch (n) { case 0: break; default: return; }", "const int z = Number(); if (n >= 0 && n < z && z <= 4)",
+                       "switch (n) { case 0: break; default: return; }", "const int z = number; if (n >= 0 && n < z && z <= 4)",
                        "if (n / 4 == 0)", "if (n >= 0 && n / 4 < 1)", "if ((n & ~3) == 0)", "if (n & ~3) return;",
                        "if (n >> 2 == 0)", "if (n >> 3) return;", "if (n >= 0 && n * sizeof(int) < sizeof(int[4]))",
                        "if (abs((int)n) < 4)", "if ((n >= 0) & (n < 4))", "if (n + 1 < 5)", "if (n + 1 > 4) return;",
-                       "if (4 - n > 0 && n >= 0)"]
+                       "if (4 - n > 0 && n >= 0)", "double e = n; if (e >= 0 && e < 4)", "if (n >= 0 && n < 4.5)",
+                       "__int128 k = n; if (k >= 0 && k < 4)", "__int128 k = (__int128)n * 2; if (k >= 0 && k < 10)"]
 INPUT_INDEX = INDEX + ["int k = n + 1; if (k > 0 && k < 4) a[k] = 1;", "a[n == 2] = 1;", "a[!!n] = 1;",
                        "bool k = n; a[k] = 1;", "a[(unsigned char)n & 3] = 1;", "a[(unsigned)n % 4] = 1;",
                        "int k = n / 2; if (n >= 0 && n <= 7) a[k] = 1;", "int k = n * 3; if (n >= 0 && n <= 1) a[k] = 1;",
                        "if (n >= 0 && n <= 3) a[4 - n] = 1;"]
 # Pairs of these decide whether memory is allocated and whether it is released.
-SUBJECT = {"int": "int n = Number();", "unsigned": "unsigned n = Number();", "input": "int n = atoi(Word());",
-           "length": "const char *w = Name(); size_t n = strlen(w);"}
+SUBJECT = {"int": "int n = number;", "unsigned": "unsigned n = number;", "input": "int n = atoi(word);",
+           "length": "const char *w = name; size_t n = strlen(w);"}
 CHECKS = ["n > 3", "n >= 4", "n + 1 > 4", "n < 1", "!n", "n == 0", "n != 4", "n & 1", "n & 4", "(n >> 2) & 1", "n % 2",
           "n / 4", "n * 2 > 7", "(unsigned)n < 4", "(int)n < 0", "(signed char)n < 0", "(unsigned char)n > 127",
           "abs((int)n) > 3", "n > 0 && n < 5", "!(n <= 0 || n >= 5)", "(n & 5) == 5", "(n & ~3) != 0"]
@@ -184,7 +189,10 @@ RESIZE = [
     'char b[{N}]; int k = sscanf("abcdefghijk", "%5c", b);', 'int *p = new int(1); int n = {N}; *(unsigned char *)&n = 0; if (!n) delete p; else free(malloc(1));',
     'struct { int a; char n[4]; int z; } o{}; char *q = o.n; int *a = (int *)(q - 4); *a = {N};',
 ]
-VALUES = [0, 1, 2, 3, 4, 5, 9, -1, -2, -3, 260, -5, -252, 4294967292]
+# Two of these pass a check on a truncated number or on a product that wraps. The last one
+# makes an unsigned product wrap. In a signed one that would be undefined.
+VALUES = [0, 1, 2, 3, 4, 5, 9, -1, -2, -3, 260, -5, -252, 4294967292, 200, 4294967296, 4611686018427387905,
+          2147483650]
 
 
 def candidates():
@@ -243,17 +251,17 @@ def candidates():
 
 
 def runs(body):
-    if re.search(r"(Word|Number|Name)\(\)", body):
-        return len(VALUES)
+    if re.search(r"Number\(\)|\b(number|word|name)\b", body):
+        return len(VALUES) - ("unsigned n" not in body)
     return 8 if body.count("On()") > 2 else 4 if "On()" in body else 1
 
 
 def write(source, bodies):
     lines = PRELUDE.splitlines()
     # The analyzer cannot see the value, so both branches stay possible for it.
-    lines += ["bool On();", "int Number();", "const char *Word();", "const char *Name();", "void Outside();"]
+    lines += ["bool On();", "int Number();", "void Outside();"]
     first = len(lines) + 1
-    lines += [f"void F{n}() {{ {body} }}" for n, body in enumerate(bodies)]
+    lines += [f"void F{n}(int number, const char *word, const char *name) {{ {body} }}" for n, body in enumerate(bodies)]
     source.write_text("\n".join(lines) + "\n")
     table = ", ".join(f"F{n}" for n in range(len(bodies)))
     driver = source.with_suffix(".driver.cpp")
@@ -262,11 +270,11 @@ def write(source, bodies):
         f"long long Any() {{ const long long values[] = {{{', '.join(map(str, VALUES))}}}; return values[answers]; }}",
         "int Number() { return int(Any()); }",
         "const char *Word() { static char word[24]; snprintf(word, sizeof word, \"%lld\", Any()); return word; }",
-        "const char *Name() { const int sizes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 129, 130, 132}; static char name[200];",
+        "const char *Name() { const int sizes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 129, 130, 131, 132, 133, 134, 135}; static char name[200];",
         "  memset(name, 'n', sizeof name); name[sizes[answers]] = 0; return name; }",
         "void Outside() { g[0] = 0; }",
         "bool On() { const bool on = answers & 1; answers >>= 1; return on; }",
-        f"void (*const kCases[])() = {{{table}}};",
+        f"void (*const kCases[])(int, const char *, const char *) = {{{table}}};",
         # Each answer is one bit of the run number, and runs() allows for every call.
         # The leak check is the slow part, so only cases that allocate pay for it.
         f"const bool kAllocates[] = {{{', '.join(str(int(bool(re.search('new|alloc|strdup', body)))) for body in bodies)}}};",
@@ -278,7 +286,7 @@ def write(source, bodies):
         "for (auto &run : kCases) {",
         'std::fprintf(stderr, "#%d\\n", int(&run - kCases));',
         "for (unsigned n = 0; n < kRuns[&run - kCases]; ++n)",
-        "if (const auto child = fork(); child == 0) { answers = n; run(); if (kAllocates[&run - kCases]) { Wipe(); __lsan_do_recoverable_leak_check(); } _exit(0); }",
+        "if (const auto child = fork(); child == 0) { answers = n; run(Number(), Word(), Name()); if (kAllocates[&run - kCases]) { Wipe(); __lsan_do_recoverable_leak_check(); } _exit(0); }",
         "else if (child < 0 || waitpid(child, nullptr, 0) != child) { return 2; } } }"]) + "\n")
     return first
 
@@ -286,7 +294,7 @@ def write(source, bodies):
 # A null dereference has no rule, so those cases are left out of the score.
 REPORTS = [("null", b"SEGV"), ("CC003", b"attempting double-free"), ("CC004", b"attempting free on address"),
            ("CC005", b"alloc-dealloc-mismatch"), ("CC006", b"detected memory leaks"),
-           ("CC001", b"use-after-"), ("CC009", b"buffer-overflow|buffer-underflow|param-overlap")]
+           ("CC001", b"use-after-"), ("CC009", b"buffer-overflow|buffer-underflow|param-overlap|negative-size-param")]
 
 
 def truth(program):
@@ -302,8 +310,8 @@ def truth(program):
     for line in result.stderr.splitlines():
         if re.fullmatch(rb"#\d+", line):
             current = int(line[1:])
-        elif b"out of bounds for type" in line:
-            # A wild index can skip the red zone of the array it misses.
+        elif b"out of bounds for type" in line or b"pointer index expression" in line:
+            # A wild index can skip the red zone of the array it misses, or wrap back into it.
             found[current].add("CC009")
         elif b"ERROR: " in line:
             found[current].add(next((rule for rule, text in REPORTS if re.search(text, line)), "other"))
@@ -344,7 +352,7 @@ def main():
 
         def oracle(source):
             program = source.with_suffix(".asan")
-            subprocess.run([args.compiler, *FLAGS, "-O0", "-fsanitize=address,array-bounds",
+            subprocess.run([args.compiler, *FLAGS, "-O0", "-fsanitize=address,array-bounds,pointer-overflow",
                             source.with_suffix(".driver.cpp"), "-o", program], check=True, timeout=300)
             return truth(program)
         runs = [pool.submit(oracle, source) for source in sources]
@@ -373,11 +381,11 @@ def main():
                     outcome = "hit"
                 elif found:
                     outcome = "other rule"
-                elif kind in ("index", "input"):
-                    # Only some values are wrong, and nothing says that they occur.
-                    outcome = "unproven index"
+                elif status == "complete":
+                    outcome = "silent miss"
                 else:
-                    outcome = "silent miss" if status == "complete" else "unsupported defect"
+                    # Only some indices are wrong, and nothing says that they occur.
+                    outcome = "unproven index" if kind in ("index", "input") else "unsupported defect"
                 counts[outcome] += 1
                 if outcome in ("false alarm", "silent miss"):
                     failed = True

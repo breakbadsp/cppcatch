@@ -92,12 +92,17 @@ the length of a `std::string` is not modelled.
 
 ## Memory sweep
 
-`python3 benchmarks/memory_sweep.py` generates 31,833 functions and compares the
+`python3 benchmarks/memory_sweep.py` generates 32,333 functions and compares the
 verdicts with AddressSanitizer and the array bounds check. It takes up to
 five minutes. `--group` splits it into parts that can run side by side. Run it after changing the engine, the
 frontend or the library tables. A false alarm or a silent miss fails the run.
 
-An index with an unknown value is counted as `unproven index`, because nothing
+A defect in a `partial` function is not a silent miss, so a group shows silent
+misses only where its functions can be `complete`. `input` and `checks` therefore
+take their numbers as parameters. The `index` group calls a function without a
+body for its number, which makes every one of its functions `partial`: it tests
+for false alarms, not for silent misses. An index with an unknown value in a
+`partial` function is counted as `unproven index`, because nothing
 says that a bad value occurs. The `ABSENT` list drops 128 programs whose search
 never succeeds and whose only defect sits behind a successful one. The runtime
 cannot confirm a defect in code that never runs.
@@ -106,8 +111,14 @@ The `input`, `search`, `shared`, `parts` and `checks` groups were added after tw
 reviews found false alarms that the first version had no group for. `checks`
 allocates after one check on a number or a length and releases after another. A
 leak that depends on two checks the analyzer cannot relate counts as
-`unsupported defect`: 1,070 of its 1,637 leaks do, because reporting them all
-also gave 399 false alarms.
+`unsupported defect`: 24 of its 1,654 leaks do.
+
+## Number check
+
+`numbers_test [trials] [first seed]` compares `src/numbers.cpp` with every value
+of small types, with native 32-bit and 64-bit arithmetic, with every short text
+and with groups of related numbers. CTest runs 400 trials. After changing that
+file, run at least 20,000, split over several processes by the first seed.
 
 ## Race pairs
 
