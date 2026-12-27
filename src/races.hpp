@@ -1,5 +1,7 @@
 #pragma once
 #include "ir.hpp"
+#include <cstdint>
+#include <optional>
 
 namespace cppcatch
 {
@@ -21,6 +23,8 @@ struct Access
   int external_type_{};
   bool reference_{};
   int field_{};
+  std::optional<uint64_t> index_{};
+  Location call_{};
 };
 struct ThreadTrace
 {

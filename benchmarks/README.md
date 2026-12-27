@@ -13,6 +13,7 @@ python3 benchmarks/run.py --suite juliet-wide --output build/wide-base.json
 # After rebuilding the analyzer
 python3 benchmarks/run.py --suite fixtures juliet --baseline build/baseline.json --output build/current.json
 python3 benchmarks/run.py --suite juliet-wide --baseline build/wide-base.json --output build/wide.json
+python3 benchmarks/race_pairs.py --binary build/base build/cppcatch --output build/race-pairs.json
 python3 benchmarks/run.py --suite projects history --root ~/src --output build/projects.json
 python3 benchmarks/run.py --suite database --database build --output build/self.json
 python3 benchmarks/run.py --suite compatibility --root ~/src --output build/compatibility.json
@@ -66,6 +67,24 @@ for per-function coverage losses and changed labels. `--gate` additionally
 requires at least two repetitions, 80% complete coverage per group and,
 where labelled, 95% precision and 90% recall. Each group records any
 `unmet_targets` even without this flag. These are provisional targets.
+
+`--jobs` measures several units at once. Compare verdicts from such a run, but
+take timings only from a run with one job.
+
+## Race pairs
+
+`race_pairs.py` scores one or more analyzer builds on the same generated source.
+Each case in `race_pairs.json` races with a worker (`Overlap`), repeats the
+access after the join (`Joined`) and may touch other data or hold the same lock
+while overlapping (`Distinct`). TSan runs every function three times and has to
+agree with the label. `--attempts 0` skips TSan, which is how CTest runs it.
+
+A false alarm, or a race in a `checked` function with no finding, fails the run.
+Unsupported races are counted separately and never as passes. `development`
+guided the Phase 3 work. `heldout` was written without access to the analyzer
+or its tests. It stopped being held out once its first result was known, so
+write a new sample for the next claim about unseen code. The first result was
+11 of 24 races, against 1 of 24 before Phase 3.
 
 ## Runtime cross-checks
 
