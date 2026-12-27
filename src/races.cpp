@@ -78,12 +78,11 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace)
           {other->at_, other->write_ ? "conflicting write here" : "conflicting read here"});
       if (access.call_.line_)
       {
-        finding.notes_.push_back(
-            {access.at_, access.write_ ? "write in helper" : "read in helper"});
+        finding.notes_.push_back({access.at_, access.write_ ? "write here" : "read here"});
       }
       if (other->call_.line_)
       {
-        finding.notes_.push_back({other->call_, "conflicting helper called here"});
+        finding.notes_.push_back({other->call_, "conflicting access reached from here"});
       }
       for (const int id : {other->worker_, access.worker_})
       {

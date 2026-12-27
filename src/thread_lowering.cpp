@@ -1,5 +1,6 @@
 #include "thread_lowering.hpp"
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/CXXInheritance.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/Basic/SourceManager.h>
@@ -66,6 +67,27 @@ const VarDecl *Variable(ExprPtr p_expr)
   const auto *var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
   return var ? var->getCanonicalDecl() : nullptr;
 }
+const CXXRecordDecl *ClassOf(QualType p_type)
+{
+  const auto type = p_type.getNonReferenceType();
+  return type->isPointerType() ? type->getPointeeCXXRecordDecl() : type->getAsCXXRecordDecl();
+}
+// A base that occurs twice holds separate copies of its fields, which one key cannot tell apart.
+bool HasSingleBase(const ASTContext &p_context, const CXXRecordDecl *p_object,
+                   const CXXRecordDecl *p_base)
+{
+  if (!p_object || !p_base || !p_object->hasDefinition())
+  {
+    return false;
+  }
+  if (p_object->getCanonicalDecl() == p_base->getCanonicalDecl())
+  {
+    return true;
+  }
+  CXXBasePaths paths;
+  return p_object->isDerivedFrom(p_base, paths) &&
+         !paths.isAmbiguous(p_context.getCanonicalTagType(p_base));
+}
 bool HasLaunch(const Stmt *p_stmt, int p_depth = 0)
 {
   if (!p_stmt || isa<LambdaExpr>(p_stmt) || p_depth >= 160)
@@ -106,7 +128,7 @@ struct Lane
   const VarDecl *receiver_{};
   // A default member initializer names the object being built, not receiver_.
   bool constructing_{};
-  SourceLocation call_;
+  SourceLocation call_; // Outermost call or construction that reached this code.
   const Stmt *helper_body_{};
   std::set<const VarDecl *> private_;
   std::map<const VarDecl *, Object> pointers_;
@@ -146,6 +168,8 @@ private:
     return loc.isValid() ? Location{loc.getFilename(), loc.getLine(), loc.getColumn()} : Location{};
   }
   Object Resolve(const Lane &p_lane, ExprPtr p_expr);
+  Object Member(const Lane &p_lane, const MemberExpr &p_expr) const;
+  static Object Named(const Lane &p_lane, const VarDecl *p_var);
   static Object Pointee(const Lane &p_lane, ExprPtr p_pointer);
   Object Element(const Lane &p_lane, const ArraySubscriptExpr &p_expr);
   void Record(const Lane &p_lane, Object p_object, SourceLocation p_at, bool p_write);
@@ -227,39 +251,56 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
   {
     return Pointee(p_lane, deref->getSubExpr());
   }
-  const auto *field = dyn_cast_or_null<MemberExpr>(expr);
-  const auto *member = field ? dyn_cast<FieldDecl>(field->getMemberDecl()) : nullptr;
-  if (field && (!member || member->isBitField() || member->getParent()->isUnion() ||
-                member->getType()->isReferenceType()))
+  if (const auto *member = dyn_cast_or_null<MemberExpr>(expr))
+  {
+    return Member(p_lane, *member);
+  }
+  return Named(p_lane, Variable(expr));
+}
+Object Builder::Named(const Lane &p_lane, const VarDecl *p_var)
+{
+  const auto key = p_lane.Actual(p_var);
+  // Clang omits the capture of a reference with a constant initializer. Such a
+  // name without a known target is some other object, never a new one.
+  const bool unbound = p_var && p_var->getType()->isReferenceType() && !isa<ParmVarDecl>(p_var) &&
+                       !p_var->hasGlobalStorage() && !p_lane.aliases_.contains(p_var);
+  const bool per_thread =
+      p_var && p_var->getTLSKind() != VarDecl::TLS_None && p_var == key.base_ && p_lane.id_;
+  return !p_var || unbound || per_thread || p_lane.private_.contains(key.base_) ? Object{} : key;
+}
+Object Builder::Member(const Lane &p_lane, const MemberExpr &p_expr) const
+{
+  const auto *field = dyn_cast<FieldDecl>(p_expr.getMemberDecl());
+  if (!field || field->isBitField() || field->getParent()->isUnion() ||
+      field->getType()->isReferenceType())
   {
     return {};
   }
-  if (field && isa<CXXThisExpr>(Unwrap(field->getBase())))
+  const auto *object = Unwrap(p_expr.getBase());
+  Object key;
+  if (isa<CXXThisExpr>(object))
   {
-    return p_lane.constructing_ ? Object{} : Object{p_lane.receiver_, member};
-  }
-  if (field && field->isArrow())
-  {
-    const auto target = Pointee(p_lane, field->getBase());
-    if (!target.base_ || target.field_ || target.index_)
+    if (p_lane.constructing_)
     {
       return {};
     }
-    return {target.base_, member};
+    key.base_ = p_lane.receiver_;
   }
-  const auto *original = Variable(field ? field->getBase() : expr);
-  const auto key = p_lane.Actual(original);
-  if (!original ||
-      (original->getTLSKind() != VarDecl::TLS_None && original == key.base_ && p_lane.id_) ||
-      p_lane.private_.contains(key.base_))
+  else
+  {
+    key = p_expr.isArrow() ? Pointee(p_lane, object) : Named(p_lane, Variable(object));
+    if (key == Object{} || key.field_ || key.index_)
+    {
+      return {};
+    }
+  }
+  const auto type = key.base_ ? key.base_->getType() : object->getType();
+  if (!HasSingleBase(*context_, ClassOf(type), dyn_cast<CXXRecordDecl>(field->getParent())))
   {
     return {};
   }
-  if (!field)
-  {
-    return key;
-  }
-  return key.field_ || key.index_ ? Object{} : Object{key.base_, member};
+  key.field_ = field;
+  return key;
 }
 void Builder::AccessAt(Lane &p_lane, ExprPtr p_expr, bool p_write)
 {
@@ -282,7 +323,7 @@ void Builder::AccessAt(Lane &p_lane, ExprPtr p_expr, bool p_write)
     const auto *name = dyn_cast<DeclRefExpr>(Unwrap(p_expr));
     const auto *var = Variable(p_expr);
     if ((name && isa<EnumConstantDecl>(name->getDecl())) ||
-        (var && (var->getTLSKind() != VarDecl::TLS_None ||
+        (var && ((var->getTLSKind() != VarDecl::TLS_None && !var->getType()->isReferenceType()) ||
                  p_lane.private_.contains(p_lane.Actual(var).base_))))
     {
       return;
@@ -336,6 +377,7 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
     return Gap("unsupported thread launch");
   }
   Lane child;
+  child.aliases_ = p_parent.aliases_;
   const auto *callable = Unwrap(p_ctor.getArg(0));
   if (const auto *named = Variable(callable); named && named->hasInit())
   {
@@ -389,6 +431,7 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
       else
       {
         AccessAt(p_parent, expr, false);
+        child.aliases_.erase(var->getCanonicalDecl());
         child.private_.insert(var->getCanonicalDecl());
       }
     }
@@ -458,6 +501,10 @@ bool Builder::BindReceiver(const Lane &p_lane, Lane &p_frame, const CXXMemberCal
   const auto *method = p_call.getMethodDecl();
   const auto *object = p_call.getImplicitObjectArgument();
   if (!method || method->isVirtual() || method->getParent()->getNumBases())
+  {
+    return false;
+  }
+  if (!HasSingleBase(*context_, ClassOf(Unwrap(object)->getType()), method->getParent()))
   {
     return false;
   }
@@ -601,10 +648,13 @@ void Builder::Construct(Lane &p_lane, const CXXConstructExpr &p_ctor, int p_dept
     {
       return Gap("unsupported thread effect");
     }
+    const auto outer =
+        std::exchange(p_lane.call_, p_lane.call_.isValid() ? p_lane.call_ : p_ctor.getExprLoc());
     for (const auto *init : ctor->inits())
     {
       Walk(p_lane, init->getInit(), p_depth + 1);
     }
+    p_lane.call_ = outer;
     return;
   }
   if (!ctor->isTrivial() || !ctor->isCopyConstructor() || p_ctor.getNumArgs() != 1 ||
@@ -613,7 +663,8 @@ void Builder::Construct(Lane &p_lane, const CXXConstructExpr &p_ctor, int p_dept
     return Gap("unsupported thread effect");
   }
   const auto source = Resolve(p_lane, p_ctor.getArg(0));
-  if (!source.base_ || source.field_ || source.index_)
+  if (!source.base_ || source.field_ || source.index_ ||
+      !HasSingleBase(*context_, ClassOf(source.base_->getType()), record))
   {
     return Gap("unresolved aggregate copy");
   }
@@ -750,6 +801,10 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
       }
       else if (var->getType()->isReferenceType())
       {
+        if (!var->hasInit())
+        {
+          continue; // A local extern declaration names an unknown global object.
+        }
         const auto *original = var->getInit()->IgnoreParens();
         if (const auto *cleanup = dyn_cast<ExprWithCleanups>(original))
         {
@@ -762,15 +817,17 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
           {
             p_lane.private_.insert(var);
           }
+          p_lane.aliases_[var] = {var}; // The reference is the only name of its temporary.
           continue;
         }
         const auto *target = Variable(init);
-        if (target && p_lane.id_ && target->getTLSKind() != VarDecl::TLS_None)
+        if (target && p_lane.id_ && target->getTLSKind() != VarDecl::TLS_None &&
+            !target->getType()->isReferenceType())
         {
           p_lane.private_.insert(var);
           continue;
         }
-        const auto key = target ? p_lane.Actual(target) : Resolve(p_lane, init);
+        const auto key = Resolve(p_lane, init);
         if (key == Object{})
         {
           return Gap("unresolved alias");
@@ -962,8 +1019,11 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
   if (const auto *init = dyn_cast<CXXDefaultInitExpr>(expr))
   {
     const bool outer = std::exchange(p_lane.constructing_, true);
+    const auto call =
+        std::exchange(p_lane.call_, p_lane.call_.isValid() ? p_lane.call_ : init->getExprLoc());
     Walk(p_lane, init->getExpr(), p_depth + 1);
     p_lane.constructing_ = outer;
+    p_lane.call_ = call;
     return;
   }
   if (isa<IntegerLiteral, CXXBoolLiteralExpr, FloatingLiteral, CharacterLiteral,
