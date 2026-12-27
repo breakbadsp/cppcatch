@@ -478,7 +478,9 @@ void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vecto
     }
     auto &source = p_state.slots_[p_args[i]];
     p_state.slots_[slot] = source;
-    if (param.kind_ == Kind::Unique)
+    // Lowering already constructed the by-value argument, including any copy
+    // from a named owner. Its temporary and the parameter are one owner.
+    if (Owner(param.kind_))
     {
       source = {};
     }

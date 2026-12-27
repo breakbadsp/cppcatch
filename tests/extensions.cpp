@@ -2610,3 +2610,42 @@ int ResetNullGroup()
   delete raw;
   return observer.expired() ? *raw : 0;
 } // CC001
+bool DropsLastOwner(std::shared_ptr<int> p_owner)
+{
+  std::weak_ptr<int> observer = p_owner;
+  p_owner.reset();
+  return observer.expired();
+} // skipped:unknown weak ownership
+int TemporaryNullOwner()
+{
+  auto *raw = new int(1);
+  delete raw;
+  return DropsLastOwner(std::shared_ptr<int>(static_cast<int *>(nullptr))) ? *raw : 0;
+} // CC001
+int TemporaryStrongOwner()
+{
+  auto *raw = new int(1);
+  delete raw;
+  return DropsLastOwner(std::make_shared<int>(1)) ? *raw : 0;
+} // CC001
+int MovedIntoHelper()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  DropsLastOwner(std::move(owner));
+  return *raw;
+} // CC001
+int CopiedIntoHelper()
+{
+  auto owner = std::make_shared<int>(1);
+  auto *raw = owner.get();
+  DropsLastOwner(owner);
+  return *raw;
+} // ok
+int RetainedNullOwner()
+{
+  std::shared_ptr<int> owner(static_cast<int *>(nullptr));
+  auto *raw = new int(1);
+  delete raw;
+  return DropsLastOwner(owner) ? *raw : 0;
+} // ok
