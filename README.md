@@ -2,4 +2,82 @@
 
 # CppCatch
 
-Created in [T3 Code](https://t3.codes).
+CppCatch is an experimental static memory and data race analyzer for C++. It uses Clang for
+parsing and type resolution. Its own control flow, memory model and path explorer
+track an allocation across raw aliases, unique moves and shared ownership.
+A separate pass checks overlapping accesses in recognized thread launches.
+Neither pass needs to run the analyzed program.
+
+## Build and run
+
+The tested configuration uses Clang and LLVM 23 with development headers,
+libclang-cpp, a C++23 standard library, CMake 3.25+, Ninja and Python 3.11+ for tests.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+build/cppcatch tests/cases.cpp -- -std=c++20
+```
+
+The final command analyzes deliberately buggy fixtures and exits 1. For a project
+with a compilation database, pass the build directory and the source files.
+
+```sh
+build/cppcatch -p build --json src/engine.cpp
+```
+
+Use trusted build inputs. Run with `--headers` to include project header
+definitions, `--dump-ir` to see branch targets and `--trace` to follow executed
+operations on stderr. JSON includes findings, notes, parse status and coverage
+per function. Exit 0 means no findings, 1 means findings, 2 means a frontend
+or invocation error. Always inspect coverage, including when the exit code is 0.
+
+## Scope
+
+The [Phase 1 design](docs/phase-1-design.md) describes CC001 through CC008.
+The memory pass also handles ordinary integral and enum `switch` dispatch,
+fallthrough and cleanup. Its per-function results appear in `functions`.
+Partial analysis can produce findings, but uncertain ownership suppresses leak
+reports. A switch covering all named enumerators can still receive an unnamed
+value. If only that possibility leads to a leak, CppCatch records an
+`unnamed enum value` gap. Skipped functions have no memory verdict.
+
+**CC009** reports a read or write outside a known allocation. It compares the
+byte offset and access width with the size of a modeled array or allocation,
+including selected `memcpy`, `memmove` and `memset` calls. Forming a one-past
+address is allowed. Unknown sizes, symbolic indices and general subobject
+bounds can go unchecked even in a completed function.
+
+**CC010** reports a possible race with both access locations and the worker
+launch sites. It looks for overlapping accesses to the same scalar or field
+with at least one write and no common known mutex. The supported subset
+includes straight-line `std::thread` and `std::jthread` workers, simple lambdas,
+visible function workers, local aliases, explicit joins, scoped jthread joins,
+`std::mutex` and common RAII guards. Atomic-only operations are excluded.
+
+Inspect `race_coverage` separately. A recognized launch gets `checked` or
+`unsupported` and a reason. An absent entry means no launch was recognized.
+Unresolved aliases between reference parameters, unmodeled destructors,
+dynamic local static initialization, unknown synchronization, mixed atomics
+and ordinary accesses, detached workers and conditional worker bodies can
+prevent a verdict. Race analysis does not
+cover general happens-before relationships, thread pools or cross-file calls.
+
+Both passes are bounded. A clean run can miss bugs, and infeasible paths can
+still produce warnings. Keep runtime sanitizers in the test pipeline.
+
+For work on the engine alone, configure with `-DCPPCATCH_FRONTEND=OFF`.
+The ownership test runs without the Clang SDK or any compiler analysis tools.
+
+## Measuring analysis quality
+
+Run the offline benchmark twice per input and compare future builds on the same corpus.
+
+```sh
+python3 benchmarks/run.py --output build/baseline.json
+python3 benchmarks/run.py --baseline build/baseline.json --output build/current.json
+```
+
+See [benchmark inputs and scoring](benchmarks/README.md) for the optional Juliet,
+project, historical and compilation database suites.

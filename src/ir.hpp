@@ -1,0 +1,138 @@
+#pragma once
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace cppcatch
+{
+using Slot = int;
+struct Location
+{
+  std::string file_;
+  unsigned line_{}, column_{};
+  auto operator<=>(const Location &) const = default;
+};
+enum class Kind
+{
+  Plain = 0,
+  Raw,
+  Unique,
+  Shared,
+  Borrow,
+  String,
+  Reference
+};
+enum class Family
+{
+  None = 0,
+  Scalar,
+  Array,
+  C,
+  Stack,
+  Static,
+  Managed,
+  External
+};
+enum class Op
+{
+  Unknown = 0,
+  Constant,
+  Null,
+  Allocate,
+  Resize,
+  Local,
+  Copy,
+  Move,
+  Borrow,
+  Offset,
+  Use,
+  Release,
+  Destroy,
+  Drop,
+  Reset,
+  Detach,
+  Swap,
+  Escape,
+  Opaque,
+  Call,
+  Branch,
+  Jump,
+  Return,
+  Test,
+  Add,
+  EndObject,
+  Gap,
+  Field,
+  CopyFields,
+  Bind,
+  Store,
+  Load,
+  FieldAddress,
+  IndirectOwner,
+  Terminate,
+  StackAllocate,
+  Multiply,
+  Convert,
+  Compound,
+  Clobber,
+  Complement,
+  Length
+};
+struct Instruction
+{
+  Op op_{};
+  Location at_{};
+  Slot out_{}, a_{}, b_{};
+  int number_{};
+  int bytes_{};
+  int length_{-1};
+  bool heap_destructor_{};
+  Slot extent_{};
+  Kind kind_{};
+  Family family_{};
+  std::string text_{};
+  std::vector<Slot> args_{};
+  std::vector<Slot> mutable_scalars_{};
+};
+struct Parameter
+{
+  Slot slot_{};
+  Kind kind_{};
+  bool by_reference_{};
+};
+struct Function
+{
+  std::string name_;
+  Location at_;
+  Kind result_{};
+  std::vector<Parameter> parameters_{};
+  std::vector<Instruction> code_{};
+  Slot slots_{};
+  bool root_{};
+  std::map<Slot, int> globals_;
+};
+using Program = std::map<int, Function>;
+struct Note
+{
+  Location at_;
+  std::string text_;
+  auto operator<=>(const Note &) const = default;
+};
+struct Finding
+{
+  Location at_;
+  int rule_{};
+  std::string message_;
+  std::vector<Note> notes_;
+  auto operator<=>(const Finding &) const = default;
+};
+struct Report
+{
+  std::vector<Finding> findings_;
+  std::set<std::string> gaps_;
+  std::vector<std::string> events_;
+  bool skipped_{};
+};
+Report Analyze(const Program &p_program, int p_entry, bool p_trace = false);
+} // namespace cppcatch

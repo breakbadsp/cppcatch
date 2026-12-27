@@ -1,0 +1,69 @@
+# Measuring CppCatch
+
+Use Python 3.11 or later. The default `fixtures` suite and the optional `extensions` suite are offline. The static benchmark runner
+executes only the analyzer, never the programs it reads. Use trusted repositories
+and compilation databases. Reports include paths and source locations.
+
+```sh
+curl -fL https://samate.nist.gov/SARD/downloads/test-suites/2017-10-01-juliet-test-suite-for-c-cplusplus-v1-3.zip -o build/juliet.zip
+python3 benchmarks/run.py --suite bounds races --gate --output build/concurrency.json
+python3 benchmarks/run.py --suite extensions --gate --output build/extensions.json
+python3 benchmarks/run.py --suite fixtures juliet --output build/baseline.json
+# After rebuilding the analyzer
+python3 benchmarks/run.py --suite fixtures juliet --baseline build/baseline.json --output build/current.json
+python3 benchmarks/run.py --suite projects history --root ~/src --output build/projects.json
+python3 benchmarks/run.py --suite database --database build --output build/self.json
+python3 benchmarks/run.py --suite compatibility --root ~/src --output build/compatibility.json
+```
+
+* `bounds` covers byte bounds and switch dispatch. `races` scores CC010 against
+  the separate race coverage entries. A checked launch earns complete coverage
+  in this suite. Unsupported launches must give the expected reason. Database
+  reports list race counts separately from memory coverage.
+* `juliet` verifies the SHA-256 of [NIST Juliet C/C++ 1.3](https://samate.nist.gov/SARD/test-suites/112)
+  before reading headers and the 165 baseline C++ translation units for CWE-401,
+  415, 416, 590 and 762. Score each bad function and its good controls for
+  the intended rule. Keep other findings as incidental or unlabelled. This
+  subset measures simple flows. It cannot estimate precision on production code.
+* `projects` uses four source files in local Triangulator and SP checkouts.
+  `database` analyzes each distinct source in a compile database. These have
+  no truth labels. `compatibility` checks Modern Exchange separately so an
+  unsupported C++26 contract is visible as a frontend failure.
+* `history` reads two SP changes and their parents from Git. It checks the
+  string append function directly and adds a small caller to instantiate
+  the owning-pointer example. Each pair tests for CC006 before and silence
+  after. The source snapshots stay in a temporary directory.
+
+Coverage is complete functions divided by all reported functions, including
+partial and skipped functions. A failed unit contributes no coverage verdict.
+Check unit errors separately. Missing positive findings count as misses.
+For a label shared by multiple specializations, the least complete result
+determines coverage for the label. An inconclusive safe control earns no
+true negative. Unexpected warnings on gap-only labels count as false positives.
+Each positive can earn one hit. Additional in-scope findings count as false positives. Precision is
+hits divided by hits plus false positives. Recall is hits divided by expected
+positives. A zero denominator is unavailable. Reasons can overlap.
+
+Reports retain raw results and median elapsed milliseconds per translation unit,
+including startup. The default two runs must agree on parsed JSON. Inputs are
+checked by name, source digest, revision, labels and arguments. Keep toolchains,
+included headers and environment fixed when comparing. A dirty checkout flag
+cannot capture all header changes. Results are local observations.
+
+Tool failures, nondeterminism, missing labels, incorrect gap reasons and
+regressions against a supplied baseline return nonzero. Inspect `changes`
+for per-function coverage losses and changed labels. `--gate` additionally
+requires at least two repetitions, 80% complete coverage per group and,
+where labelled, 95% precision and 90% recall. Each group records any
+`unmet_targets` even without this flag. These are provisional targets.
+
+## Runtime cross-checks
+
+Run `python3 benchmarks/sanitizers.py` on a host with clang++, ASan and TSan.
+This optional command builds and executes only the curated no-argument
+bounds and race fixtures in temporary directories. Each positive needs both
+the expected static rule and the corresponding sanitizer report. A silent
+TSan run on a positive gets up to five attempts in total, with retries printed.
+Every safe control must be silent on the first run. These checks exercise
+specific inputs and schedules. They cannot establish sanitizer parity or
+production false-positive rates.
