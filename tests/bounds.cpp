@@ -644,3 +644,122 @@ int ScanBackPastStart()
   }
   return index;
 } // partial:loop unrolling+CC009
+char shared_name[8];
+int shared_table[4] = {1, 2, 3, 4};
+void SetSharedName(const char *p_text)
+{
+  std::strncpy(shared_name, p_text, 7);
+  shared_name[7] = 0;
+}
+void ShortenSharedName()
+{
+  SetSharedName("abcdefg");
+  SetSharedName("a");
+  std::strcat(shared_name, "bcdef");
+} // ok
+void ExtendSharedName()
+{
+  SetSharedName("abcdefg");
+  std::strcat(shared_name, "h");
+} // CC009
+void ChangeSharedEntry()
+{
+  shared_table[1] = 5;
+}
+int IndexSharedEntry()
+{
+  int data[4] = {1, 2, 3, 4};
+  shared_table[1] = 2;
+  ChangeSharedEntry();
+  return data[shared_table[1]];
+} // CC009
+int IndexRestoredEntry()
+{
+  int data[4] = {1, 2, 3, 4};
+  ChangeSharedEntry();
+  shared_table[1] = 3;
+  return data[shared_table[1]];
+} // ok
+void ReleaseThroughSearch()
+{
+  char *text = static_cast<char *>(std::malloc(8));
+  if (!text)
+  {
+    return;
+  }
+  std::strcpy(text, "a,b");
+  char *found = std::strchr(text, 'a');
+  std::free(found);
+} // partial:symbolic offset
+void WriteThroughSearch()
+{
+  char text[8] = "abc";
+  char *found = std::strchr(text, 'c');
+  if (found)
+  {
+    found[1] = 'd';
+    found[2] = 0;
+  }
+  std::strcat(text, "efg");
+} // partial:unknown string length
+void GrowKeepsText()
+{
+  char *text = static_cast<char *>(std::malloc(8));
+  if (!text)
+  {
+    return;
+  }
+  std::strcpy(text, "abcdefg");
+  char *more = static_cast<char *>(std::realloc(text, 12));
+  if (!more)
+  {
+    std::free(text);
+    return;
+  }
+  std::strcat(more, "hijkl");
+  std::free(more);
+} // CC009
+void MoveKeepsText()
+{
+  char text[8] = "xabcdef";
+  std::memmove(text, text + 1, 7);
+  std::strcat(text, "g");
+} // ok
+void MoveThenOverflow()
+{
+  char text[8] = "xabcdef";
+  std::memmove(text, text + 1, 7);
+  std::strcat(text, "gh");
+} // CC009
+void PadCharacter()
+{
+  char text[4];
+  std::sprintf(text, "%4c", 'a');
+} // CC009
+void PadCharacterSafe()
+{
+  char text[5];
+  std::sprintf(text, "%4c", 'a');
+} // ok
+void PatchLowByte()
+{
+  int data[4]{};
+  int index = 0x102;
+  *reinterpret_cast<char *>(&index) = 1;
+  index -= 0x100;
+  data[index] = 1;
+} // ok
+void PatchLowBytePast()
+{
+  int data[4]{};
+  int index = 1;
+  *reinterpret_cast<char *>(&index) = 4;
+  data[index] = 1;
+} // CC009
+void CutThroughOffset()
+{
+  char text[8] = "abcdefg";
+  int cut = 2;
+  *(text + cut) = 0;
+  std::strcat(text, "cdefg");
+} // ok

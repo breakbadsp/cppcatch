@@ -11,6 +11,9 @@ constexpr ArgumentRule kNone{};
 constexpr ArgumentRule kString{ArgumentEffect::ReadString};
 constexpr ArgumentRule kRead{ArgumentEffect::Read};
 constexpr ArgumentRule kWrite{ArgumentEffect::Write};
+constexpr ArgumentRule kEnd{ArgumentEffect::End};
+constexpr auto kSame = LibraryResult::Same;
+constexpr auto kInside = LibraryResult::Inside;
 constexpr ArgumentRule Reads(int p_count, int p_scale = -1)
 {
   return {ArgumentEffect::Read, p_count, p_scale};
@@ -44,33 +47,33 @@ const std::map<std::string_view, LibraryRule> &Rules()
       {"rand", {{}}},
       {"clock", {{}}},
       {"time", {{kWrite}}},
-      {"fgets", {{Writes(1), kNone, kNone}}},
-      {"fgetws", {{Writes(1), kNone, kNone}}},
+      {"fgets", {{Writes(1), kNone, kNone}, false, kSame}},
+      {"fgetws", {{Writes(1), kNone, kNone}, false, kSame}},
       {"fread", {{Writes(1, 2), kNone, kNone, kNone}}},
       {"fwrite", {{Reads(1, 2), kNone, kNone, kNone}}},
       {"read", {{kNone, Writes(2), kNone}}},
       {"write", {{kNone, Reads(2), kNone}}},
       {"recv", {{kNone, Writes(2), kNone, kNone}}},
       {"send", {{kNone, Reads(2), kNone, kNone}}},
-      {"gets", {{{ArgumentEffect::WriteUnknown}}}},
+      {"gets", {{{ArgumentEffect::WriteUnknown}}, false, kSame}},
       {"strcmp", {{kString, kString}}},
       {"strcasecmp", {{kString, kString}}},
       {"strcoll", {{kString, kString}}},
       {"wcscmp", {{kString, kString}}},
-      {"strstr", {{kString, kString}}},
-      {"strpbrk", {{kString, kString}}},
+      {"strstr", {{kString, kString}, false, kInside}},
+      {"strpbrk", {{kString, kString}, false, kInside}},
       {"strspn", {{kString, kString}}},
       {"strcspn", {{kString, kString}}},
-      {"wcsstr", {{kString, kString}}},
-      {"strchr", {{kString, kNone}}},
-      {"strrchr", {{kString, kNone}}},
-      {"wcschr", {{kString, kNone}}},
-      {"wcsrchr", {{kString, kNone}}},
+      {"wcsstr", {{kString, kString}, false, kInside}},
+      {"strchr", {{kString, kNone}, false, kInside}},
+      {"strrchr", {{kString, kNone}, false, kInside}},
+      {"wcschr", {{kString, kNone}, false, kInside}},
+      {"wcsrchr", {{kString, kNone}, false, kInside}},
       // These stop at the first difference, so only the first element is certain.
       {"strncmp", {{kRead, kRead, kNone}}},
       {"strncasecmp", {{kRead, kRead, kNone}}},
       {"wcsncmp", {{kRead, kRead, kNone}}},
-      {"memchr", {{kRead, kNone, kNone}}},
+      {"memchr", {{kRead, kNone, kNone}, false, kInside}},
       {"strnlen", {{kRead, kNone}}},
       {"memcmp", {{Reads(2), Reads(2), kNone}}},
       {"wmemcmp", {{Reads(2), Reads(2), kNone}}},
@@ -78,12 +81,17 @@ const std::map<std::string_view, LibraryRule> &Rules()
       {"atol", {{kString}, true}},
       {"atoll", {{kString}, true}},
       {"atof", {{kString}}},
-      {"wcstol", {{kString, kWrite, kNone}, true}},
-      {"strtol", {{kString, kWrite, kNone}, true}},
-      {"strtoll", {{kString, kWrite, kNone}, true}},
-      {"strtoul", {{kString, kWrite, kNone}, true}},
-      {"strtoull", {{kString, kWrite, kNone}, true}},
-      {"strtod", {{kString, kWrite}}},
+      {"wcstol", {{kString, kEnd, kNone}, true}},
+      {"strtol", {{kString, kEnd, kNone}, true}},
+      {"strtoll", {{kString, kEnd, kNone}, true}},
+      {"strtoul", {{kString, kEnd, kNone}, true}},
+      {"strtoull", {{kString, kEnd, kNone}, true}},
+      {"wcstoul", {{kString, kEnd, kNone}, true}},
+      {"wcschrnul", {{kString, kNone}, false, kInside}},
+      {"strchrnul", {{kString, kNone}, false, kInside}},
+      {"strcasestr", {{kString, kString}, false, kInside}},
+      {"wcspbrk", {{kString, kString}, false, kInside}},
+      {"strtod", {{kString, kEnd}}},
   };
   return kRules;
 }
@@ -176,11 +184,14 @@ std::optional<FormatSummary> ParseFormat(std::string_view p_format)
       return std::nullopt;
     }
     const char conversion = p_format[i];
-    // A 64-bit number needs 22 octal digits. The sign and an alternate form add more.
-    const bool integer = std::string_view("diouxXc").contains(conversion) && plain;
+    // A 64-bit number needs 22 octal digits, and an alternate form adds one more. Digit
+    // grouping and a precision can add any number.
+    const auto options = p_format.substr(start, i - start);
+    const bool integer = std::string_view("diouxXc").contains(conversion) &&
+                         options.find_first_of(".'") == std::string_view::npos;
     const bool narrow = !std::string_view("hlLqjzt").contains(p_format[i - 1]);
     bounded &= integer;
-    longest += conversion == 'c' ? 1 : narrow ? 11 : 22;
+    longest += std::max(width, conversion == 'c' ? 1 : (narrow ? 11 : 22) + options.contains('#'));
     if (conversion == 's' && plain)
     {
       summary.pieces_.push_back({'s', wide});
@@ -194,8 +205,15 @@ std::optional<FormatSummary> ParseFormat(std::string_view p_format)
     // Any number prints at least one digit, except zero with a zero precision.
     const bool number = conversion != 's' && (plain || width > 0);
     summary.minimum_ += std::max(width, number ? 1 : 0);
-    summary.exact_ = false;
-    summary.pieces_.push_back({conversion == 's' ? 'r' : '\0', wide});
+    const bool decimal =
+        plain && std::string_view("diu").contains(conversion) && p_format[i - 1] != 'h';
+    summary.exact_ &= decimal;
+    summary.pieces_.push_back({conversion == 's'   ? 'r'
+                               : conversion == 'c' ? 'c'
+                               : !decimal          ? '\0'
+                               : conversion == 'u' ? 'u'
+                                                   : 'd',
+                               wide});
   }
   summary.maximum_ = bounded ? longest : -1;
   return summary;
@@ -246,7 +264,8 @@ std::optional<std::vector<ScanPiece>> ParseScan(std::string_view p_format)
     }
     const bool number = std::string_view("diouxX").contains(conversion) && !width;
     const bool string = conversion == 's' || conversion == '[';
-    pieces.push_back({number ? 'd' : string && width ? 's' : '\0', width, wide});
+    const char kind = number ? 'd' : conversion == 'c' ? 'c' : !string ? '\0' : width ? 's' : 'u';
+    pieces.push_back({kind, conversion == 'c' ? std::max(width, 1) : width, wide});
   }
   return pieces;
 }

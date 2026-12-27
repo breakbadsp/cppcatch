@@ -2,8 +2,11 @@
 
 The lifetime group crosses an allocation, an alias, a release and a later use. The
 text group crosses a destination, a source string and a copying operation. The index
-group guards an unknown number before it reaches a buffer. Only these generated
-programs are built and run.
+group guards an unknown number before it reaches a buffer, and the input group does
+the same with a number that is read from outside the program. The search group keeps a
+pointer that a library function found in a string. The shared group changes a global
+array in one function and uses it in another. The parts group ends and replaces one
+member of an object. Only these generated programs are built and run.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -35,6 +38,14 @@ void Delete(int *p) { delete p; }
 void Clear(int *&p) { delete p; p = nullptr; }
 void Give(int **p) { delete *p; *p = new int(3); }
 void Read(const int *p) { int c = *p; }
+char g[16];
+void Empty() { g[0] = 0; }
+void Fill() { strcpy(g, "abcdefgh"); }
+void Append(const char *s) { strcat(g, s); }
+char *Global() { return g; }
+struct Item { int a, b; Item(int n) : a(n), b(n) {} ~Item() {} };
+struct Slot { alignas(Item) unsigned char s[sizeof(Item)]; int has; };
+struct Two { Item first, second; int last; };
 """
 ALLOCATE = {
     "new": "int *p = new int(1);",
@@ -100,6 +111,7 @@ TEXT = ["strcpy(d, s);", "strncpy(d, s, 8);", "strncpy(d, s, 9);", "strncpy(d, s
         "char *e = new char[strlen(s) + 1]; strcpy(e, s); delete[] e;",
         "puts(s);", "strcpy(d + 4, s);", "memmove(d, d + 1, 7); strcpy(d, s);",
         "memset(d, 'q', 8); d[7] = 0; strcat(d, s);"]
+GROUPS = "lifetime", "text", "index", "input", "search", "shared", "parts"
 LENGTHS = [3, 6, 7, 8]
 GUARD = ["", "if (n < 4)", "if (n >= 0)", "if (n >= 0 && n < 4)", "if (n > 0 && n <= 4)", "if (n >= 4)",
          "if (!(n < 0 || n > 3))", "if (n < 0 || n > 3) return;", "if (n > 9) return; if (n >= 4)",
@@ -115,7 +127,48 @@ INDEX = ["a[n] = 1;", "int v = a[n];", "*(a + n) = 1;", "int *p = &a[0]; p += n;
          "long k = n; a[k] = 1;", "unsigned char c = n; a[c] = 1;", "a[3 - n] = 1;", "a[n / 2] = 1;"]
 ARRAY = {"stack": ("int a[4]{};", ""), "heap": ("int *a = new int[4]();", "delete[] a;"),
          "member": ("struct { int a[4]; } o{}; int *a = o.a;", "")}
-VALUES = [0, 1, 3, 4, 5, 9, -1, 260]
+INPUT = {
+    "atoi": "int n = atoi(Word());", "strtol": "long n = strtol(Word(), nullptr, 10);",
+    "strtoul": "size_t n = strtoul(Word(), nullptr, 10);",
+    "sscanf": 'int n; if (sscanf(Word(), "%d", &n) != 1) return;',
+    "unsigned sscanf": 'unsigned n; if (sscanf(Word(), "%u", &n) != 1) return;',
+}
+INPUT_GUARD = GUARD + ["if (n >= 0 && n < sizeof(int[4]) / sizeof(int))", "if ((unsigned)n < 4)",
+                       "if ((size_t)n >= 4) return;", "size_t u = n; if (u < 4)", "if (n == 0)",
+                       "switch (n) { case 0: break; default: return; }", "const int z = Number(); if (n >= 0 && n < z && z <= 4)"]
+INPUT_INDEX = INDEX + ["int k = n + 1; if (k > 0 && k < 4) a[k] = 1;", "a[n == 2] = 1;", "a[!!n] = 1;",
+                       "bool k = n; a[k] = 1;", "a[(unsigned char)n & 3] = 1;", "a[(unsigned)n % 4] = 1;"]
+STORE = {"stack": ("char b[16]; char *d = b;", ""), "heap": ("char *d = (char *)malloc(16); if (!d) return;", "free(d);"),
+         "member": ("struct { char d[16]; } o; char *d = o.d;", ""), "global": ("char *d = g;", "")}
+FILL = ['strcpy(d, "ab:cd");', 'strcpy(d, "abcdefgh:jklm");', 'strcpy(d, "12:34567890");', 'd[0] = 0;']
+FIND = ["char *q = strchr(d, ':');", "char *q = strrchr(d, 'c');", 'char *q = strstr(d, ":");',
+        "char *q = strpbrk(d, \":,\");", "char *q = (char *)memchr(d, ':', 3);", "char *q = nullptr; long v = strtol(d, &q, 10);",
+        "char *q = strchr(d, ':'); if (q) ++q;", "char *q = d;"]
+# Searches that never succeed in the string at the given position of FILL.
+ABSENT = {(1, 4), (2, 1), *((3, find) for find in (0, 1, 2, 3, 4, 6))}
+FOUND = ["if (q) *q = 0; strcat(d, \"123456789\");", "if (q) *q = 0; strcat(d, \"12345\");", "if (!q) strcat(d, \"12\");",
+         "if (q) strcpy(q, \"xy\");", "if (q && *q == ':') *q = 0; strcat(d, \"1234567\");", "int n = strlen(d); d[n] = 0;",
+         "strcat(d, \"12345678\"); if (q) *q = 1;", "if (q) free(q);", "free(d); if (q) *q = 1; return;",
+         "free(d); if (q) free(d); return;", "if (q) d = nullptr;", "if (q == d) return;", "if (q) q[0] = q[1];"]
+SHARED = ["Fill();", "Empty();", "Append(\"1234\");", "Outside();", "strcpy(g, \"abcdefghijkl\");", "g[0] = 0;", "g[4] = 0;",
+          "strcat(g, \"12345\");", "strcpy(Global(), \"abcde\");", "if (On()) Empty(); else Fill();"]
+PARTS_OF = {
+    "slot": ("Slot o; new (o.s) Item(1); o.has = 1; Item *p = reinterpret_cast<Item *>(o.s);", "o.has", ""),
+    "heap slot": ("Slot *h = new Slot; new (h->s) Item(1); h->has = 1; Item *p = reinterpret_cast<Item *>(h->s);", "h->has", "delete h;"),
+    "member": ("alignas(Two) char m[sizeof(Two)]; Two *t = new (m) Two{1, 2, 3}; Item *p = &t->first;", "t->last", ""),
+    "second": ("alignas(Two) char m[sizeof(Two)]; Two *t = new (m) Two{1, 2, 3}; Item *p = &t->second;", "t->first.a", ""),
+}
+PART_USE = ["p->~Item();", "p->~Item(); {O} = 0;", "p->~Item(); int v = {O};", "p->~Item(); new (p) Item(2); p->a = 1;",
+            "p->~Item(); if (On()) new (p) Item(2); {O} = 4;", "{O} = 2; if ({O}) { p->~Item(); {O} = 0; } if ({O}) p->a = 1;"]
+RESIZE = [
+    'char *a = (char *)malloc(4); if (!a) return; strcpy(a, "{X}"); char *b = (char *)realloc(a, {N}); if (!b) { free(a); return; } strcat(b, "defg"); free(b);',
+    'char b[8] = "abcdef"; memmove(b, b + {M}, 7 - {M}); strcat(b, "{X}yz");',
+    'char b[8] = "abcdef"; memmove(b + {M}, b, 7 - {M}); b[7] = 0; strcat(b, "{X}");',
+    'char b[{N}]; int k = sscanf("abcdefghijk", "%{N}c", b);', 'char b[{N}]; int k = sscanf("abcdefghijk", "%{N}s", b);',
+    'char b[{N}]; int k = sscanf("abcdefghijk", "%5c", b);', 'int *p = new int(1); int n = {N}; *(unsigned char *)&n = 0; if (!n) delete p; else free(malloc(1));',
+    'struct { int a; char n[4]; int z; } o{}; char *q = o.n; int *a = (int *)(q - 4); *a = {N};',
+]
+VALUES = [0, 1, 3, 4, 5, 9, -1, 260, -5, -252, 4294967292]
 
 
 def candidates():
@@ -134,14 +187,43 @@ def candidates():
         yield "index", f"{array}, {guard} {index}", f"int n = Number(); {setup} {check} {{ {index} }} {cleanup}"
 
 
+    for source, array, guard, index in itertools.product(INPUT, ARRAY, INPUT_GUARD, INPUT_INDEX):
+        # How the number arrives and where the array lives have no effect on each other.
+        if array != "stack" and source != "atoi":
+            continue
+        if source != "atoi" and (INPUT_GUARD.index(guard) + INPUT_INDEX.index(index)) % 2:
+            continue
+        setup, cleanup = ARRAY[array]
+        check = guard.replace("return;", f"{{ {cleanup} return; }}")
+        body = f"{INPUT[source]} {setup} {check} {{ {index} }} {cleanup}"
+        yield "input", f"{source}, {array}, {guard} {index}", body
+    for store, fill, find, use in itertools.product(STORE, FILL, FIND, FOUND):
+        if (FILL.index(fill), FIND.index(find)) in ABSENT and re.search(r"if \(q\) (free|d =)|^free", use):
+            # The defect is in code that never runs, which ASan cannot confirm.
+            continue
+        setup, cleanup = STORE[store]
+        body = f"{setup} {fill} {find} {use} {cleanup}"
+        yield "search", f"{store}, {fill} {find} {use}", body
+    for steps in itertools.product(SHARED, repeat=3):
+        yield "shared", " ".join(steps), " ".join(steps)
+    for part, use in itertools.product(PARTS_OF, PART_USE):
+        setup, other, cleanup = PARTS_OF[part]
+        yield "parts", f"{part}, {use}", f"{setup} {use} {cleanup}".replace("{O}", other)
+    for operation, text, size, shift in itertools.product(RESIZE, ["a", "abc"], [4, 7, 8, 12], [1, 3]):
+        body = operation.replace("{X}", text).replace("{N}", str(size)).replace("{M}", str(shift))
+        yield "parts", body, body
+
+
 def runs(body):
-    return len(VALUES) if "Number()" in body else 4 if "On()" in body else 1
+    if "Word()" in body or "Number()" in body:
+        return len(VALUES)
+    return 8 if body.count("On()") > 2 else 4 if "On()" in body else 1
 
 
 def write(source, bodies):
     lines = PRELUDE.splitlines()
     # The analyzer cannot see the value, so both branches stay possible for it.
-    lines += ["bool On();", "int Number();"]
+    lines += ["bool On();", "int Number();", "const char *Word();", "void Outside();"]
     first = len(lines) + 1
     lines += [f"void F{n}() {{ {body} }}" for n, body in enumerate(bodies)]
     source.write_text("\n".join(lines) + "\n")
@@ -149,10 +231,13 @@ def write(source, bodies):
     driver = source.with_suffix(".driver.cpp")
     driver.write_text("\n".join([
         f'#include "{source}"', "unsigned answers;",
-        f"int Number() {{ const int values[] = {{{', '.join(map(str, VALUES))}}}; return values[answers]; }}",
+        f"long long Any() {{ const long long values[] = {{{', '.join(map(str, VALUES))}}}; return values[answers]; }}",
+        "int Number() { return int(Any()); }",
+        "const char *Word() { static char word[24]; snprintf(word, sizeof word, \"%lld\", Any()); return word; }",
+        "void Outside() { g[0] = 0; }",
         "bool On() { const bool on = answers & 1; answers >>= 1; return on; }",
         f"void (*const kCases[])() = {{{table}}};",
-        # Two calls are the most any case makes, so four runs cover every path.
+        # Each answer is one bit of the run number, and runs() allows for every call.
         # The leak check is the slow part, so only cases that allocate pay for it.
         f"const bool kAllocates[] = {{{', '.join(str(int(bool(re.search('new|alloc|strdup', body)))) for body in bodies)}}};",
         f"const unsigned kRuns[] = {{{', '.join(str(runs(body)) for body in bodies)}}};",
@@ -187,6 +272,9 @@ def truth(program):
     for line in result.stderr.splitlines():
         if re.fullmatch(rb"#\d+", line):
             current = int(line[1:])
+        elif b"out of bounds for type" in line:
+            # A wild index can skip the red zone of the array it misses.
+            found[current].add("CC009")
         elif b"ERROR: " in line:
             found[current].add(next((rule for rule, text in REPORTS if re.search(text, line)), "other"))
     return found
@@ -212,11 +300,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, nargs="+", default=[ROOT / "build/cppcatch"])
     parser.add_argument("--compiler", default="clang++")
+    parser.add_argument("--group", nargs="+", choices=GROUPS, default=GROUPS)
     parser.add_argument("--stride", type=int, default=1, help="run every n-th case, 1 for all")
     parser.add_argument("--offset", type=int, default=0, help="first case of the stride")
     parser.add_argument("--show", type=int, default=20, help="mismatches to print per build")
     args = parser.parse_args()
-    cases = list(candidates())[args.offset::args.stride]
+    cases = [case for case in candidates() if case[0] in args.group][args.offset::args.stride]
     size = -(-len(cases) // PARTS)
     parts = [cases[start:start + size] for start in range(0, len(cases), size)]
     with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(WORKERS) as pool:
@@ -225,7 +314,7 @@ def main():
 
         def oracle(source):
             program = source.with_suffix(".asan")
-            subprocess.run([args.compiler, *FLAGS, "-O0", "-fsanitize=address",
+            subprocess.run([args.compiler, *FLAGS, "-O0", "-fsanitize=address,array-bounds",
                             source.with_suffix(".driver.cpp"), "-o", program], check=True, timeout=300)
             return truth(program)
         runs = [pool.submit(oracle, source) for source in sources]
@@ -237,12 +326,15 @@ def main():
     failed = False
     for binary, rows in zip(args.binary, results):
         shown = 0
-        for group in ("lifetime", "text", "index"):
+        for group in args.group:
             counts = Counter()
             for n, ((kind, name, _), (found, status, reasons)) in enumerate(zip(cases, rows)):
                 if kind != group:
                     continue
                 expected = actual.get(n, set())
+                if kind == "input":
+                    # A wild index can miss every red zone.
+                    expected = {"CC009" if rule == "null" else rule for rule in expected}
                 if "null" in expected:
                     outcome = "null dereference"
                 elif not expected:
@@ -251,7 +343,7 @@ def main():
                     outcome = "hit"
                 elif found:
                     outcome = "other rule"
-                elif kind == "index":
+                elif kind in ("index", "input"):
                     # Only some values are wrong, and nothing says that they occur.
                     outcome = "unproven index"
                 else:

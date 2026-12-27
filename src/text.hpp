@@ -22,6 +22,10 @@ public:
   {
     ranges_.clear();
   }
+  [[nodiscard]] bool Empty() const
+  {
+    return ranges_.empty();
+  }
   void Forget(std::int64_t p_begin, std::int64_t p_end);
   void Zero(std::int64_t p_begin, std::int64_t p_end);
   void Characters(std::int64_t p_begin, std::int64_t p_count, int p_width);

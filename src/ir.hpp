@@ -83,7 +83,8 @@ enum class Op
   Fill,
   CopyText,
   Format,
-  Read
+  Read,
+  Alias
 };
 struct Instruction
 {
@@ -104,8 +105,21 @@ struct Instruction
   std::vector<Slot> mutable_pointers_{};
   // Arguments passed by value to a parameter that points to a complete object type.
   std::vector<Slot> pointees_{};
+  // Numbers that a format prints.
+  std::vector<Slot> numbers_{};
   // Identifies the callee, so that two results of one function can be related.
   int origin_{};
+  // Integer types of the first and second operand: the width in bits, negative
+  // when signed. For an access, the second operand is the index.
+  int domain_{}, right_domain_{};
+};
+// An array that outlives a call. Every function that names it sees one object.
+struct SharedArray
+{
+  Slot slot_{};
+  int id_{};
+  int bytes_{};
+  Location at_{};
 };
 struct Parameter
 {
@@ -123,6 +137,9 @@ struct Function
   Slot slots_{};
   bool root_{};
   std::map<Slot, int> globals_;
+  std::vector<SharedArray> arrays_;
+  // The source file that holds the body, or zero for one from a header.
+  int unit_{};
 };
 using Program = std::map<int, Function>;
 struct Note

@@ -14,7 +14,18 @@ enum class ArgumentEffect
   // The amount written depends on data the call receives.
   WriteUnknown,
   // One number stored from outside the program.
-  Input
+  Input,
+  // Receives a pointer into the first argument.
+  End
+};
+// How the result relates to the first argument.
+enum class LibraryResult
+{
+  Unrelated = 0,
+  // The argument itself, or null.
+  Same,
+  // Some position inside it, or null.
+  Inside
 };
 struct ArgumentRule
 {
@@ -29,6 +40,7 @@ struct LibraryRule
 {
   std::vector<ArgumentRule> arguments_;
   bool input_result_{};
+  LibraryResult result_{};
 };
 struct FormatRule
 {
@@ -38,7 +50,8 @@ struct FormatRule
 struct FormatPiece
 {
   // 's' for a whole string argument, 'r' for a string that is padded or cut,
-  // 'n' for a stored count, 0 for anything else.
+  // 'n' for a stored count, 'd' and 'u' for a decimal number without padding,
+  // 'c' for one character, 0 for anything else.
   char kind_{};
   bool wide_{};
 };
@@ -48,7 +61,8 @@ struct FormatSummary
   int minimum_{};
   // The most characters the conversions can write, or -1 without a limit.
   int maximum_{};
-  // Only literal text and complete strings, so the total is their sum.
+  // Only literal text, complete strings and decimal numbers, so the total is
+  // their sum. The minimum counts one digit for each number.
   bool exact_{true};
   // One entry per variadic argument.
   std::vector<FormatPiece> pieces_;
@@ -56,7 +70,8 @@ struct FormatSummary
 struct ScanPiece
 {
   // 'd' for a number of any size, 's' for a string of at most `width_`
-  // characters, 0 for a value limited by the text itself.
+  // characters, 'c' for exactly that many without a terminator, 'u' for a string
+  // of any length, 0 for a value limited by the text itself.
   char kind_{};
   int width_{};
   bool wide_{};

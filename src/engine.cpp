@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <deque>
 #include <format>
+#include <limits>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 namespace cppcatch
@@ -38,6 +40,8 @@ struct Value
   Slot member_{};
   int case_source_{};
   bool unknown_element_{};
+  // The address lies somewhere inside its target, at an offset nobody knows.
+  bool drifts_{};
   bool unknown_length_{};
   // Byte range of the array member this address was formed from, if any.
   std::int64_t low_{}, high_{-1};
@@ -53,11 +57,15 @@ struct Storage
   ByteText text_{};
   // Numbers last read from or written to an element, by offset and width.
   std::map<std::int64_t, std::pair<int, Value>> cells_{};
-  // Offsets of objects ended by an explicit destructor call. The storage survives.
-  std::set<std::int64_t> dead_objects_{};
+  // Byte ranges of objects ended by an explicit destructor call. The storage survives.
+  std::map<std::int64_t, std::int64_t> dead_objects_{};
+  // A global array, which any function without a visible body may change.
+  bool shared_{};
   bool use_reported_{}, bounds_reported_{};
   // Steps at which the storage appeared and became invalid.
   int born_{}, died_{};
+  // Step of the last string operation on a global array.
+  int written_{};
   bool heap_destructor_{};
   int binding_{};
   std::optional<std::int64_t> bytes_{};
@@ -72,6 +80,26 @@ struct Comparison
   int source_{};
   std::int64_t bound_{};
   bool less_{};
+};
+// How an unknown number was computed from another one.
+struct Link
+{
+  enum class Kind
+  {
+    // The result depends on the source in a way that ranges cannot follow.
+    Tainted = 0,
+    // The source plus a constant.
+    Shifted,
+    // The source in another type, equal wherever that type can hold it.
+    Cast,
+    // The source in a type that may not hold it.
+    Truncated,
+    // Zero or one, for whether the source is nonzero.
+    Truth
+  };
+  Kind kind_{};
+  int source_{};
+  std::int64_t shift_{};
 };
 struct Forks
 {
@@ -120,6 +148,16 @@ struct State
   std::map<int, int> decided_origins_;
   // Unknown numbers that came from outside the program.
   std::set<int> inputs_;
+  // What the type or the computation of a number allows, as opposed to a decision.
+  std::map<int, Interval> domains_;
+  std::map<int, Link> links_;
+  // One operation on the same unknown operands always gives the same number.
+  std::map<std::tuple<std::string, int, std::int64_t, int>, int> results_;
+  std::map<int, int> arrays_;
+  // Characters read from a string of known length, and searches in one. The
+  // engine knows how long the string is but not what it says.
+  std::set<int> contents_;
+  bool uncertain_text_{};
 };
 // An unresolved pointer reference can designate any exposed pointer slot or
 // another unresolved reference. A write invalidates those alternatives in both
@@ -153,8 +191,105 @@ void ForgetCells(Storage &p_block, std::int64_t p_begin, std::int64_t p_end)
   std::erase_if(p_block.cells_, [&](const auto &p_cell)
                 { return p_cell.first < p_end && p_cell.first + p_cell.second.first > p_begin; });
 }
+constexpr std::int64_t kLowest = std::numeric_limits<std::int64_t>::min();
+constexpr std::int64_t kHighest = std::numeric_limits<std::int64_t>::max();
+Interval Both(const Interval &p_left, const Interval &p_right)
+{
+  return {std::max(p_left.low_, p_right.low_), std::min(p_left.high_, p_right.high_)};
+}
+bool Inside(const Interval &p_inner, const Interval &p_outer)
+{
+  return p_inner.low_ >= p_outer.low_ && p_inner.high_ <= p_outer.high_;
+}
+// The extreme values stand for "no limit" and stay where they are.
+Interval Shift(Interval p_range, std::int64_t p_distance)
+{
+  for (auto *end : {&p_range.low_, &p_range.high_})
+  {
+    if (*end != kLowest && *end != kHighest && __builtin_add_overflow(*end, p_distance, end))
+    {
+      return {};
+    }
+  }
+  return p_range;
+}
+Interval TypeRange(int p_domain)
+{
+  if (!p_domain)
+  {
+    return {};
+  }
+  const int bits = std::abs(p_domain) - (p_domain < 0);
+  const auto high = bits >= 63 ? kHighest : (std::int64_t{1} << bits) - 1;
+  return {p_domain > 0 ? 0 : bits >= 63 ? kLowest : -high - 1, high};
+}
+// The range of an operation on a number in the given range and a constant.
+std::optional<Interval> Combine(const std::string &p_op, const Interval &p_range,
+                                std::int64_t p_constant)
+{
+  const bool positive = p_range.low_ >= 0;
+  const auto apply = [&](const auto &p_step) -> Interval
+  {
+    return {p_range.low_ == kLowest ? kLowest : p_step(p_range.low_),
+            p_range.high_ == kHighest ? kHighest : p_step(p_range.high_)};
+  };
+  if (p_op == "+=")
+  {
+    return Shift(p_range, p_constant);
+  }
+  if (p_op == "-=")
+  {
+    return Shift(p_range, -p_constant);
+  }
+  if (p_op == "*=" && p_constant >= 0)
+  {
+    if (!p_constant)
+    {
+      return Interval{0, 0};
+    }
+    const auto limit = kHighest / p_constant;
+    return apply(
+        [&](std::int64_t p_end)
+        { return p_end > limit    ? kHighest
+                 : p_end < -limit ? kLowest
+                                  : p_end * p_constant; });
+  }
+  if (p_op == "/=" && p_constant > 0)
+  {
+    return apply([&](std::int64_t p_end) { return p_end / p_constant; });
+  }
+  if (p_op == ">>=" && p_constant >= 0 && p_constant < 63)
+  {
+    return apply([&](std::int64_t p_end) { return p_end >> p_constant; });
+  }
+  if (p_op == "&=" && p_constant >= 0)
+  {
+    return Interval{0, positive ? std::min(p_constant, p_range.high_) : p_constant};
+  }
+  if (p_op == "%=" && p_constant > 0)
+  {
+    return Interval{positive ? 0 : 1 - p_constant,
+                    positive ? std::min(p_constant - 1, p_range.high_) : p_constant - 1};
+  }
+  if ((p_op == "|=" || p_op == "^=") && positive && p_constant >= 0 &&
+      p_range.high_ < kHighest / 4 && p_constant < kHighest / 4)
+  {
+    // Neither can set a bit above the highest one of its operands.
+    std::int64_t mask = 1;
+    while (mask <= std::max(p_constant, p_range.high_))
+    {
+      mask <<= 1;
+    }
+    return Interval{0, mask - 1};
+  }
+  return std::nullopt;
+}
 Slot Binding(const Storage &p_block, const Value &p_address)
 {
+  if (p_address.drifts_)
+  {
+    return 0;
+  }
   if (p_address.member_)
   {
     return p_address.member_;
@@ -178,6 +313,33 @@ Range Bounds(const Storage &p_block, const Value &p_address)
     return {0, p_block.bytes_};
   }
   return {p_address.low_, p_address.high_};
+}
+// A member is keyed by the object that declares it, which can start at the same
+// offset as one of its other members.
+bool Within(const Storage &p_block, std::int64_t p_offset, int p_slot, std::int64_t p_begin,
+            std::int64_t p_end)
+{
+  if (const auto it = p_block.extents_.find(p_slot); it != p_block.extents_.end())
+  {
+    return it->second.first >= p_begin && it->second.second <= p_end;
+  }
+  return p_offset >= p_begin && p_offset < p_end;
+}
+// Code that steps back out of a member is looking for the object around it.
+void LeaveMember(const Storage &p_block, Value &p_address, std::int64_t p_step)
+{
+  if (const auto it = p_block.extents_.find(p_address.member_);
+      p_step && p_address.member_ && it != p_block.extents_.end())
+  {
+    // The address named a member. After a step only its place in the object counts.
+    p_address.offset_ = it->second.first + p_step;
+    p_address.member_ = 0;
+  }
+  if (p_address.offset_ < p_address.low_)
+  {
+    p_address.low_ = 0;
+    p_address.high_ = -1;
+  }
 }
 bool Owner(Kind p_kind)
 {
@@ -239,6 +401,24 @@ private:
   void Relate(State &p_state, int p_out, int p_source, const std::string &p_op,
               std::int64_t p_bound);
   std::optional<std::int64_t> Known(const State &p_state, const Value &p_value) const;
+  // Everything this path says about an unknown number.
+  Interval Span(const State &p_state, int p_predicate, int p_depth = 0) const;
+  void Limit(State &p_state, int p_slot, int p_domain);
+  // Carries a decision on a computed number back to what it was computed from.
+  void Narrow(State &p_state, int p_predicate);
+  void Trust(State &p_state, const Value &p_value);
+  bool Tainted(const State &p_state, int p_predicate) const;
+  bool Contents(const State &p_state, int p_predicate) const;
+  int Result(State &p_state, const std::string &p_op, int p_left, std::int64_t p_right,
+             int p_domain);
+  void Resolve(State &p_state, int p_slot, const Location &p_at);
+  // The object behind a pointer, including one that could still be null.
+  int Target(const State &p_state, const Value &p_value) const;
+  void Alias(State &p_state, const Instruction &p_op, int p_source, int p_out);
+  void Convert(State &p_state, const Instruction &p_op, int p_source, int p_out);
+  void Compound(State &p_state, const Instruction &p_op, int p_source, int p_right, int p_out);
+  void Share(State &p_state, const Function &p_function, const Frame &p_frame);
+  bool Suspect(State &p_state);
   void Decide(State &p_state, int p_predicate, bool p_truth);
   void Queue(State p_state);
   void Enter(State &p_state, int p_id, int p_destination, const std::vector<int> &p_args);
@@ -246,6 +426,8 @@ private:
   void Exit(State &p_state, const Instruction &p_op, Value p_result);
   void ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
                  int p_target, PathAction p_action = PathAction::Stop);
+  // Set while an operation relies on what a string already holds.
+  bool on_text_{};
   void Allocate(State &p_state, const Instruction &p_op, int p_out, Value p_old);
   void Free(State &p_state, Value p_value, Family p_family, const Location &p_at);
   void Drop(State &p_state, int p_slot, const Location &p_at);
@@ -262,7 +444,8 @@ bool Harmless(const std::string &p_gap)
 {
   return p_gap == "external scalar call" || p_gap == "unnamed enum value" ||
          p_gap == "opaque call" || p_gap == "call depth limit" || p_gap == "loop unrolling" ||
-         p_gap == "path limit" || p_gap == "unknown string length";
+         p_gap == "path limit" || p_gap == "unknown string length" ||
+         p_gap == "unknown string contents" || p_gap == "exception handler";
 }
 void Engine::Gap(State &p_state, const std::string &p_reason)
 {
@@ -282,7 +465,9 @@ void Engine::ReportBug(State &p_state, const Location &p_at, int p_rule, const s
   auto notes = block.history_;
   // A helper that receives an object already in the wrong state is not at fault.
   // Blame the outermost such call, so that every caller gets a finding of its own.
-  const auto since = p_rule == 1 || p_rule == 3 ? block.died_ : block.born_;
+  const auto since = p_rule == 1 || p_rule == 3  ? block.died_
+                     : on_text_ && block.shared_ ? block.written_
+                                                 : block.born_;
   auto at = p_at;
   for (const auto &frame : p_state.frames_)
   {
@@ -309,6 +494,27 @@ void Engine::Queue(State p_state)
   }
   queue_.push_back(std::move(p_state));
 }
+void Engine::Share(State &p_state, const Function &p_function, const Frame &p_frame)
+{
+  for (const auto &[slot, id, bytes, at] : p_function.arrays_)
+  {
+    auto &target = p_state.arrays_[id];
+    if (!target)
+    {
+      target = static_cast<int>(p_state.memory_.size());
+      // No caller hands this object over, so an error is reported where it happens.
+      p_state.memory_.push_back(Storage{.family_ = Family::Static,
+                                        .history_ = {{at, "storage acquired here"}},
+                                        .shared_ = true,
+                                        .born_ = std::numeric_limits<int>::max()});
+    }
+    if (auto &block = p_state.memory_[target]; bytes && !block.bytes_)
+    {
+      block.bytes_ = bytes;
+    }
+    p_state.slots_[p_frame.slots_[slot]] = Value{.target_ = target};
+  }
+}
 void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vector<int> &p_args)
 {
   const auto &fn = program_->at(p_id);
@@ -331,6 +537,7 @@ void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vecto
     }
     frame.slots_[slot] = it->second;
   }
+  Share(p_state, fn, frame);
   for (size_t i = 0; i < fn.parameters_.size(); ++i)
   {
     const auto &param = fn.parameters_[i];
@@ -367,7 +574,8 @@ void Engine::Free(State &p_state, Value p_value, Family p_family, const Location
     return;
   }
   auto &block = p_state.memory_[p_value.target_];
-  if (block.family_ == Family::External && !block.unknown_ && !p_value.offset_ && !p_value.member_)
+  const bool interior = p_value.offset_ && !p_value.drifts_;
+  if (block.family_ == Family::External && !block.unknown_ && !interior && !p_value.member_)
   {
     // The origin is unknown, but the caller's object still ends here.
     if (block.freed_)
@@ -397,11 +605,16 @@ void Engine::Free(State &p_state, Value p_value, Family p_family, const Location
     ReportBug(p_state, p_at, 3, "allocation released twice", p_value.target_);
     return;
   }
-  if (block.family_ == Family::Stack || block.family_ == Family::Static || p_value.offset_ != 0 ||
+  if (block.family_ == Family::Stack || block.family_ == Family::Static || interior ||
       p_value.member_)
   {
     ReportBug(p_state, p_at, 4, "release of a non-heap or interior address", p_value.target_);
     return;
+  }
+  if (p_value.drifts_)
+  {
+    // Only the start of the allocation can be released, and this may be another place.
+    Gap(p_state, "symbolic offset");
   }
   if (block.family_ == Family::Managed && !p_value.owns_)
   {
@@ -558,6 +771,17 @@ void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value 
       p_op.family_, false, false, false, false, false, {{p_op.at_, "storage acquired here"}}});
   p_state.memory_.back().born_ = p_state.step_;
   p_state.memory_.back().heap_destructor_ = p_op.heap_destructor_;
+  const auto old = p_old.target_;
+  if (p_op.op_ == Op::Resize && old && !p_old.member_ && !p_old.offset_ && !p_old.drifts_ &&
+      !p_state.memory_[old].unknown_)
+  {
+    // What fits in the new block keeps its contents.
+    const auto bytes = p_state.slots_[p_state.frames_.back().slots_[p_op.b_]].integer_;
+    auto &block = p_state.memory_.back();
+    block.text_.CopyFrom(p_state.memory_[old].text_, 0, 0, bytes.value_or(0));
+    block.cells_ = p_state.memory_[old].cells_;
+    ForgetCells(block, bytes.value_or(0), kHighest);
+  }
   if (p_op.bytes_ > 0)
   {
     const auto count = p_op.extent_
@@ -631,6 +855,17 @@ bool Engine::Materialize(State &p_state, int p_slot, const Location &p_at)
   value.target_ = object;
   return true;
 }
+int Engine::Target(const State &p_state, const Value &p_value) const
+{
+  if (p_value.target_ || p_value.integer_ || !p_value.predicate_)
+  {
+    return p_value.target_;
+  }
+  const auto it = p_state.pointees_.find(p_value.predicate_);
+  const auto known = p_state.conditions_.find(p_value.predicate_);
+  const bool null = known != p_state.conditions_.end() && !known->second;
+  return it == p_state.pointees_.end() || null ? 0 : it->second;
+}
 void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
 {
   // Each exposed slot is cleared before following its old value, including
@@ -641,7 +876,7 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
   {
     p_state.exposed_.insert(binding);
     auto &slot = p_state.slots_[binding];
-    if (slot.target_)
+    if (Target(p_state, slot))
     {
       pending.push_back(slot);
     }
@@ -651,8 +886,9 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
   };
   while (!pending.empty())
   {
-    const auto value = pending.back();
+    auto value = pending.back();
     pending.pop_back();
+    value.target_ = Target(p_state, value);
     if (!value.target_)
     {
       continue;
@@ -724,10 +960,11 @@ void Engine::EscapeFields(State &p_state)
     for (const auto &[id, field] : block.fields_)
     {
       const auto value = p_state.slots_[field];
-      if (value.target_ && !p_state.memory_[value.target_].transferred_)
+      if (const auto target = Target(p_state, value);
+          target && !p_state.memory_[target].transferred_)
       {
         Escape(p_state, value, false);
-        reachable.push_back(value.target_);
+        reachable.push_back(target);
       }
     }
   }
@@ -831,14 +1068,13 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
     value.predicate_ = p_state.next_predicate_++;
   }
   const int key = value.predicate_;
-  if (const auto known = Known(p_state, Value{.predicate_ = key}); known)
-  {
-    p_state.conditions_.try_emplace(key, *known != 0);
-  }
-  if (const auto it = p_state.intervals_.find(key);
-      it != p_state.intervals_.end() && (it->second.low_ > 0 || it->second.high_ < 0))
+  if (const auto range = Span(p_state, key); range.low_ > 0 || range.high_ < 0)
   {
     p_state.conditions_.try_emplace(key, true);
+  }
+  else if (!range.low_ && !range.high_)
+  {
+    p_state.conditions_.try_emplace(key, false);
   }
   if (const auto it = p_state.conditions_.find(key); it != p_state.conditions_.end())
   {
@@ -857,6 +1093,8 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
     const auto [it, fresh] = p_state.decided_origins_.try_emplace(origin->second, subject);
     p_state.correlated_ |= !fresh && it->second != subject;
   }
+  // One of the two outcomes may contradict what the string says.
+  p_state.uncertain_text_ |= Contents(p_state, subject);
   auto &forks = frame.forks_[frame.pc_ - 1];
   if (++forks.count_ > kUnrolls)
   {
@@ -893,34 +1131,204 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
   }
   p_state.guards_.push_back({p_op.at_, "condition is true"});
 }
+Interval Engine::Span(const State &p_state, int p_predicate, int p_depth) const
+{
+  Interval range;
+  const auto meet = [&](const std::map<int, Interval> &p_known)
+  {
+    if (const auto it = p_known.find(p_predicate); it != p_known.end())
+    {
+      range = Both(range, it->second);
+    }
+  };
+  meet(p_state.domains_);
+  meet(p_state.intervals_);
+  if (p_state.comparisons_.contains(p_predicate))
+  {
+    range = Both(range, {0, 1});
+  }
+  if (const auto it = p_state.links_.find(p_predicate); it != p_state.links_.end() && p_depth < 8)
+  {
+    const auto &[kind, source, shift] = it->second;
+    const auto from = Span(p_state, source, p_depth + 1);
+    const auto domain = p_state.domains_.find(p_predicate);
+    const auto type = domain == p_state.domains_.end() ? Interval{} : domain->second;
+    if (kind == Link::Kind::Truth)
+    {
+      const bool nonzero = from.low_ > 0 || from.high_ < 0;
+      const bool zero = !from.low_ && !from.high_;
+      range = Both(range, {nonzero, !zero});
+    }
+    else if (const auto moved = Shift(from, shift);
+             kind != Link::Kind::Tainted && kind != Link::Kind::Truncated &&
+             (Inside(moved, type) || (kind == Link::Kind::Shifted && type.low_ < 0)))
+    {
+      range = Both(range, moved);
+    }
+  }
+  const auto exclude = [&](std::int64_t p_value)
+  {
+    range.low_ += range.low_ == p_value;
+    range.high_ -= range.high_ == p_value;
+  };
+  if (const auto it = p_state.conditions_.find(p_predicate); it != p_state.conditions_.end())
+  {
+    if (!it->second)
+    {
+      return {0, 0};
+    }
+    exclude(0);
+  }
+  for (auto it = p_state.cases_.lower_bound({p_predicate, INT32_MIN});
+       it != p_state.cases_.end() && it->first.first == p_predicate; ++it)
+  {
+    if (const auto known = p_state.conditions_.find(it->second); known != p_state.conditions_.end())
+    {
+      if (known->second)
+      {
+        return {it->first.second, it->first.second};
+      }
+      exclude(it->first.second);
+    }
+  }
+  return range;
+}
 // The value of an unknown number once the decisions on this path leave only one,
 // or 1 for a condition known to be true.
 std::optional<std::int64_t> Engine::Known(const State &p_state, const Value &p_value) const
 {
-  if (p_value.integer_ || !p_value.predicate_)
+  if (p_value.integer_ || !p_value.predicate_ || p_value.target_)
   {
     return p_value.integer_;
   }
-  const auto key = p_value.predicate_;
-  if (const auto it = p_state.conditions_.find(key); it != p_state.conditions_.end() && !it->second)
+  const auto range = Span(p_state, p_value.predicate_);
+  if (p_value.inverted_)
   {
-    return 0;
+    // The value is whether the number is zero.
+    return range.low_ > 0 || range.high_ < 0     ? std::optional<std::int64_t>(0)
+           : range.low_ == 0 && range.high_ == 0 ? std::optional<std::int64_t>(1)
+                                                 : std::nullopt;
   }
-  if (const auto it = p_state.intervals_.find(key); it != p_state.intervals_.end())
+  return range.low_ == range.high_ ? std::optional(range.low_) : std::nullopt;
+}
+void Engine::Limit(State &p_state, int p_slot, int p_domain)
+{
+  auto &value = p_state.slots_[p_slot];
+  if (!p_slot || !p_domain || std::abs(p_domain) == 1 || value.target_ || value.integer_ ||
+      value.inverted_ || value.failed_ || value.unknown_length_ || value.member_ ||
+      value.case_source_)
   {
-    if (it->second.low_ == it->second.high_)
+    return;
+  }
+  if (!value.predicate_)
+  {
+    value.predicate_ = p_state.next_predicate_++;
+  }
+  auto &range = p_state.domains_[value.predicate_];
+  range = Both(range, TypeRange(p_domain));
+}
+void Engine::Narrow(State &p_state, int p_predicate)
+{
+  for (int depth = 0; depth < 8; ++depth)
+  {
+    const auto it = p_state.links_.find(p_predicate);
+    if (it == p_state.links_.end())
     {
-      return it->second.low_;
+      return;
     }
+    const auto [kind, source, shift] = it->second;
+    const auto range = Span(p_state, p_predicate);
+    if (kind == Link::Kind::Truncated)
+    {
+      // Someone checked part of the number. Which values that leaves is unclear.
+      Trust(p_state, Value{.predicate_ = source});
+    }
+    if (kind == Link::Kind::Tainted || kind == Link::Kind::Truncated)
+    {
+      return;
+    }
+    if (kind == Link::Kind::Truth)
+    {
+      if (range.low_ == range.high_)
+      {
+        Decide(p_state, source, range.low_ != 0);
+      }
+      return;
+    }
+    const auto domain = p_state.domains_.find(source);
+    const auto moved = Shift(range, -shift);
+    if (domain == p_state.domains_.end())
+    {
+      return;
+    }
+    // Outside the type of the source an unsigned computation has wrapped. A signed
+    // one is not allowed to.
+    const bool wraps = kind == Link::Kind::Cast || domain->second.low_ >= 0;
+    if (wraps && !Inside(moved, domain->second))
+    {
+      return;
+    }
+    auto &known = p_state.intervals_[source];
+    known = Both(known, moved);
+    p_predicate = source;
   }
-  return std::nullopt;
+}
+void Engine::Trust(State &p_state, const Value &p_value)
+{
+  auto key = p_value.predicate_;
+  for (int depth = 0; key && depth < 8; ++depth)
+  {
+    p_state.inputs_.erase(key);
+    const auto it = p_state.links_.find(key);
+    key = it == p_state.links_.end() ? 0 : it->second.source_;
+  }
+}
+bool Engine::Tainted(const State &p_state, int p_predicate) const
+{
+  for (int depth = 0; p_predicate && depth < 8; ++depth)
+  {
+    if (p_state.inputs_.contains(p_predicate))
+    {
+      return true;
+    }
+    const auto it = p_state.links_.find(p_predicate);
+    p_predicate = it == p_state.links_.end() ? 0 : it->second.source_;
+  }
+  return false;
+}
+bool Engine::Contents(const State &p_state, int p_predicate) const
+{
+  for (int depth = 0; p_predicate && depth < 8; ++depth)
+  {
+    if (p_state.contents_.contains(p_predicate))
+    {
+      return true;
+    }
+    const auto it = p_state.links_.find(p_predicate);
+    p_predicate = it == p_state.links_.end() ? 0 : it->second.source_;
+  }
+  return false;
+}
+int Engine::Result(State &p_state, const std::string &p_op, int p_left, std::int64_t p_right,
+                   int p_domain)
+{
+  if (!p_left)
+  {
+    return p_state.next_predicate_++;
+  }
+  auto &key = p_state.results_[{p_op, p_left, p_right, p_domain}];
+  if (!key)
+  {
+    key = p_state.next_predicate_++;
+  }
+  return key;
 }
 void Engine::Decide(State &p_state, int p_predicate, bool p_truth)
 {
   p_state.conditions_[p_predicate] = p_truth;
   if (const auto it = p_state.comparisons_.find(p_predicate); it != p_state.comparisons_.end())
   {
-    const auto &[source, bound, less] = it->second;
+    const auto [source, bound, less] = it->second;
     auto &interval = p_state.intervals_[source];
     if (less == p_truth)
     {
@@ -930,15 +1338,22 @@ void Engine::Decide(State &p_state, int p_predicate, bool p_truth)
     {
       interval.low_ = std::max(interval.low_, bound);
     }
+    Narrow(p_state, source);
     return;
   }
   for (const auto &[item, key] : p_state.cases_)
   {
-    if (key == p_predicate && p_truth)
+    if (key == p_predicate)
     {
-      p_state.intervals_[item.first] = {item.second, item.second};
+      if (p_truth)
+      {
+        p_state.intervals_[item.first] = {item.second, item.second};
+      }
+      Narrow(p_state, item.first);
+      return;
     }
   }
+  Narrow(p_state, p_predicate);
 }
 void Engine::Relate(State &p_state, int p_out, int p_source, const std::string &p_op,
                     std::int64_t p_bound)
@@ -951,21 +1366,13 @@ void Engine::Relate(State &p_state, int p_out, int p_source, const std::string &
   const auto source = value.predicate_;
   const bool less = p_op == "<" || p_op == "<=";
   const auto bound = p_bound + (p_op == "<=" || p_op == ">");
-  Interval interval;
-  if (const auto it = p_state.intervals_.find(source); it != p_state.intervals_.end())
-  {
-    interval = it->second;
-  }
-  if (const auto known = Known(p_state, value); known)
-  {
-    interval = {*known, *known};
-  }
+  const auto interval = Span(p_state, source);
   if (interval.high_ < bound || interval.low_ >= bound)
   {
     p_state.slots_[p_out] = Value{.integer_ = (interval.high_ < bound) == less};
     return;
   }
-  const auto key = p_state.next_predicate_++;
+  const auto key = Result(p_state, less ? "<" : ">=", source, bound, 0);
   p_state.comparisons_[key] = {source, bound, less};
   p_state.slots_[p_out] = Value{.predicate_ = key};
 }
@@ -987,7 +1394,7 @@ void Engine::ComparePointers(State &p_state, const std::string &p_op, int p_out,
     difference = 0;
   }
   else if (p_left.target_ && p_left.target_ == p_right.target_ && !p_left.member_ &&
-           !p_right.member_)
+           !p_right.member_ && !p_left.drifts_ && !p_right.drifts_)
   {
     difference = p_left.offset_ - p_right.offset_;
   }
@@ -1017,7 +1424,14 @@ void Engine::ComparePointers(State &p_state, const std::string &p_op, int p_out,
 void Engine::Test(State &p_state, const Instruction &p_op, int p_out, int p_left, int p_right)
 {
   auto &slots = p_state.slots_;
-  const Value a = slots[p_left], b = slots[p_right];
+  Value a = slots[p_left], b = slots[p_right];
+  if (p_op.kind_ != Kind::Raw)
+  {
+    for (auto *value : {&a, &b})
+    {
+      value->integer_ = value->target_ ? value->integer_ : Known(p_state, *value);
+    }
+  }
   if (a.unknown_length_ || b.unknown_length_)
   {
     slots[p_out] = Value{.unknown_length_ = true};
@@ -1036,8 +1450,16 @@ void Engine::Test(State &p_state, const Instruction &p_op, int p_out, int p_left
   {
     if (!integer && !b.integer_)
     {
-      slots[p_out] = Value{.predicate_ = p_state.next_predicate_++};
+      // Whatever the other side is, someone checked these numbers.
+      Trust(p_state, a);
+      Trust(p_state, b);
+      slots[p_out] = Value{.predicate_ = b.predicate_ && !a.inverted_ && !b.inverted_ && !b.target_
+                                             ? Result(p_state, op, a.predicate_, b.predicate_, 0)
+                                             : p_state.next_predicate_++};
       Gap(p_state, "symbolic comparison");
+      // How two unknown numbers relate, such as a count and a capacity, often decides
+      // which buffer size and index can occur together.
+      p_state.uncertain_bounds_ = true;
       return;
     }
     if (b.integer_)
@@ -1058,9 +1480,8 @@ void Engine::Test(State &p_state, const Instruction &p_op, int p_out, int p_left
   {
     // The decisions so far can exclude every other value.
     integer = Known(p_state, value);
-    if (const auto it = p_state.intervals_.find(value.predicate_);
-        !integer && equality && it != p_state.intervals_.end() &&
-        (number < it->second.low_ || number > it->second.high_))
+    const auto range = value.predicate_ ? Span(p_state, value.predicate_) : Interval{};
+    if (!integer && equality && (number < range.low_ || number > range.high_))
     {
       slots[p_out] = Value{.integer_ = op == "!="};
       return;
@@ -1075,6 +1496,16 @@ void Engine::Test(State &p_state, const Instruction &p_op, int p_out, int p_left
                       : op == ">"                  ? *integer > number
                                                    : *integer >= number;
     slots[p_out] = Value{.integer_ = test};
+    return;
+  }
+  const bool boolean =
+      value.inverted_ || value.case_source_ ||
+      (value.predicate_ && Inside(Span(p_state, value.predicate_), Interval{0, 1}));
+  if (equality && boolean && number == 1)
+  {
+    // Equal to one means true.
+    slots[p_out] = value;
+    slots[p_out].inverted_ = value.inverted_ != (op == "!=");
     return;
   }
   if (number < INT32_MIN || number > INT32_MAX || (value.inverted_ && (!equality || number)))
@@ -1121,6 +1552,16 @@ void Engine::Test(State &p_state, const Instruction &p_op, int p_out, int p_left
   }
   slots[p_out] = Value{.predicate_ = key, .inverted_ = negate, .case_source_ = predicate};
 }
+// A decision that compared unknown characters may have led here against what the
+// string really says.
+bool Engine::Suspect(State &p_state)
+{
+  if (p_state.uncertain_text_)
+  {
+    Gap(p_state, "unknown string contents");
+  }
+  return p_state.uncertain_text_;
+}
 void Engine::Access(State &p_state, const Value &p_address, std::optional<std::int64_t> p_offset,
                     std::optional<std::int64_t> p_width, const Location &p_at)
 {
@@ -1131,10 +1572,10 @@ void Engine::Access(State &p_state, const Value &p_address, std::optional<std::i
   auto &block = p_state.memory_[p_address.target_];
   std::int64_t offset{};
   const auto [low, high] = Bounds(block, p_address);
-  if (p_state.uncertain_bounds_ || block.unknown_ || block.ended_ || block.bounds_reported_ ||
-      !high || !p_offset || !p_width || *p_width <= 0 ||
+  if (p_state.uncertain_bounds_ || p_address.drifts_ || block.unknown_ || block.ended_ ||
+      block.bounds_reported_ || !high || !p_offset || !p_width || *p_width <= 0 ||
       __builtin_add_overflow(p_address.offset_, *p_offset, &offset) ||
-      (offset >= low && offset <= *high - *p_width))
+      (offset >= low && offset <= *high - *p_width) || Suspect(p_state))
   {
     return;
   }
@@ -1159,7 +1600,7 @@ void Engine::AccessElement(State &p_state, const Instruction &p_op, const Value 
   }
   auto &block = p_state.memory_[p_address.target_];
   const auto &index = slots[frame.slots_[p_op.b_]];
-  const auto position = p_op.b_ ? index.integer_ : std::optional<std::int64_t>(0);
+  const auto position = p_op.b_ ? Known(p_state, index) : std::optional<std::int64_t>(0);
   const bool member = p_op.text_ == "member";
   std::optional<std::int64_t> offset;
   if (std::int64_t bytes{}; position && *position <= INT32_MAX && *position >= INT32_MIN &&
@@ -1168,8 +1609,16 @@ void Engine::AccessElement(State &p_state, const Instruction &p_op, const Value 
     offset = bytes + (member ? p_op.number_ : 0);
   }
   // Reusing the storage of a destroyed object byte by byte is allowed.
-  const bool dead = !p_op.extent_ && (member || p_op.bytes_ != 1) && !p_address.member_ && offset &&
-                    block.dead_objects_.contains(p_address.offset_ + (member ? 0 : *offset));
+  bool dead = false;
+  if (!p_op.extent_ && (member || p_op.bytes_ != 1) && !p_address.member_ && offset &&
+      !p_address.drifts_)
+  {
+    // An access to an object around the dead one can still use its other members.
+    const auto begin = p_address.offset_ + *offset;
+    const auto it = block.dead_objects_.upper_bound(begin);
+    const auto size = p_op.bytes_ ? p_op.bytes_ : std::max(1, p_op.maximum_);
+    dead = it != block.dead_objects_.begin() && begin + size <= std::prev(it)->second;
+  }
   if ((block.ended_ || dead) && !block.unknown_)
   {
     // Later operations are still meaningful, such as releasing an expired stack
@@ -1189,23 +1638,24 @@ void Engine::AccessElement(State &p_state, const Instruction &p_op, const Value 
                                   : std::optional<std::int64_t>(p_op.bytes_);
   const auto [low, high] = Bounds(block, p_address);
   if (p_op.b_ && !position && index.predicate_ && !index.inverted_ && p_op.bytes_ && high &&
-      !p_address.member_)
+      !p_address.member_ && !p_address.drifts_)
   {
     // An unknown index is an error when the checks on this path leave no valid
     // value, or when outside input can still choose an invalid one.
-    Interval interval;
-    if (const auto it = p_state.intervals_.find(index.predicate_); it != p_state.intervals_.end())
+    auto interval = Span(p_state, index.predicate_);
+    if (index.case_source_)
     {
-      interval = it->second;
+      interval = {0, 1};
     }
     const auto first = (low - p_address.offset_) / p_op.bytes_;
     const auto end = (*high - p_address.offset_) / p_op.bytes_;
     const bool never = interval.low_ >= end || interval.high_ < first;
-    const bool input = p_state.inputs_.contains(index.predicate_) &&
-                       (interval.low_ < first || interval.high_ >= end);
+    const bool input =
+        Tainted(p_state, index.predicate_) && (interval.low_ < first || interval.high_ >= end);
     if ((never || input) && !p_state.uncertain_bounds_ && !block.unknown_ &&
-        !std::exchange(block.bounds_reported_, true))
+        !block.bounds_reported_ && !Suspect(p_state))
     {
+      block.bounds_reported_ = true;
       ReportBug(p_state, p_op.at_, 9,
                 std::format("{} exceeds {}-byte {}",
                             never ? "every index allowed here" : "index from unchecked input",
@@ -1214,12 +1664,16 @@ void Engine::AccessElement(State &p_state, const Instruction &p_op, const Value 
     }
     return;
   }
+  if (p_op.text_ == "unbounded" && high && !block.unknown_ && !p_address.member_)
+  {
+    Gap(p_state, "unknown string length");
+  }
   Access(p_state, p_address, offset, width, p_op.at_);
 }
 TextLength Engine::Measure(State &p_state, const Value &p_address, int p_width,
                            const Location &p_at)
 {
-  if (!p_address.target_ || p_address.member_ || p_width <= 0)
+  if (!p_address.target_ || p_address.member_ || p_address.drifts_ || p_width <= 0)
   {
     return {};
   }
@@ -1230,9 +1684,10 @@ TextLength Engine::Measure(State &p_state, const Value &p_address, int p_width,
   }
   const auto [low, high] = Bounds(block, p_address);
   const auto length = block.text_.Length(p_address.offset_, p_width, high);
-  if (length.unterminated_ && !p_state.uncertain_bounds_ &&
-      !std::exchange(block.bounds_reported_, true))
+  if (length.unterminated_ && !p_state.uncertain_bounds_ && !block.bounds_reported_ &&
+      !Suspect(p_state))
   {
+    block.bounds_reported_ = true;
     ReportBug(p_state, p_at, 9,
               std::format("string without a terminator is read past its {}-byte {}", *high - low,
                           p_address.high_ < 0 ? "allocation" : "member"),
@@ -1253,6 +1708,11 @@ void Engine::Fill(State &p_state, const Instruction &p_op, const Value &p_addres
   auto &block = p_state.memory_[p_address.target_];
   if (!p_address.target_ || p_address.member_ || block.unknown_)
   {
+    return;
+  }
+  if (p_address.drifts_)
+  {
+    block.text_.Clear();
     return;
   }
   const auto &slots = p_state.slots_;
@@ -1290,14 +1750,45 @@ void Engine::CopyText(State &p_state, const Instruction &p_op, const Value &p_to
   const auto width = std::int64_t{p_op.bytes_};
   const auto writable = [&]
   { return p_to.target_ && !p_to.member_ && !p_state.memory_[p_to.target_].unknown_; };
+  // Without a known length there is nothing to compare with the size of the buffer.
+  const auto unproven = [&]
+  {
+    if (writable() && Bounds(p_state.memory_[p_to.target_], p_to).high_ &&
+        !p_state.memory_[p_to.target_].bounds_reported_)
+    {
+      Gap(p_state, "unknown string length");
+    }
+  };
   if (p_op.text_ == "bytes")
   {
-    if (writable() && known_limit && p_from.target_ && !p_from.member_ &&
-        !p_state.memory_[p_from.target_].unknown_)
+    if (!writable())
     {
-      const auto source = p_state.memory_[p_from.target_].text_;
-      p_state.memory_[p_to.target_].text_.CopyFrom(source, p_from.offset_, p_to.offset_, *limit);
+      return;
     }
+    // Take the source first, because the two ranges can overlap.
+    const bool copied = known_limit && p_from.target_ && !p_from.member_ && !p_from.drifts_ &&
+                        !p_state.memory_[p_from.target_].unknown_;
+    const auto source = copied ? p_state.memory_[p_from.target_].text_ : ByteText{};
+    auto &block = p_state.memory_[p_to.target_];
+    if (!known_limit || p_to.drifts_)
+    {
+      block.text_.Clear();
+    }
+    else if (copied)
+    {
+      block.text_.CopyFrom(source, p_from.offset_, p_to.offset_, *limit);
+    }
+    else
+    {
+      block.text_.Forget(p_to.offset_, p_to.offset_ + *limit);
+    }
+    return;
+  }
+  if (p_to.drifts_)
+  {
+    p_state.memory_[p_to.target_].text_.Clear();
+    p_state.memory_[p_to.target_].cells_.clear();
+    unproven();
     return;
   }
   const bool append = p_op.text_ == "append";
@@ -1313,7 +1804,7 @@ void Engine::CopyText(State &p_state, const Instruction &p_op, const Value &p_to
   }
   // A bounded copy stops at the limit, so a missing terminator matters only before it.
   TextLength source;
-  if (p_from.target_ && !p_from.member_)
+  if (p_from.target_ && !p_from.member_ && !p_from.drifts_)
   {
     const auto &block = p_state.memory_[p_from.target_];
     if (!block.unknown_ && !block.ended_)
@@ -1346,6 +1837,10 @@ void Engine::CopyText(State &p_state, const Instruction &p_op, const Value &p_to
   {
     return;
   }
+  if (!start_exact || (!exact && !padded))
+  {
+    unproven();
+  }
   const auto begin = p_to.offset_ + start * width;
   if (!start_exact || !exact)
   {
@@ -1372,6 +1867,16 @@ void Engine::Format(State &p_state, const Instruction &p_op, const Value &p_to, 
     total += part.minimum_;
     exact &= part.exact_;
   }
+  for (const auto slot : p_op.numbers_)
+  {
+    const auto value = Known(p_state, p_state.slots_[frame.slots_[slot]]);
+    exact &= value.has_value();
+    if (value && p_op.number_)
+    {
+      // The minimum already counts one character.
+      total += static_cast<std::int64_t>(std::to_string(*value).size()) - 1;
+    }
+  }
   const auto limit = p_op.extent_ ? p_state.slots_[frame.slots_[p_op.extent_]].integer_
                                   : std::optional<std::int64_t>(INT64_MAX);
   if (limit && *limit != 0)
@@ -1383,8 +1888,15 @@ void Engine::Format(State &p_state, const Instruction &p_op, const Value &p_to, 
   {
     auto &text = p_state.memory_[p_to.target_].text_;
     p_state.memory_[p_to.target_].cells_.clear();
-    text.Forget(p_to.offset_, INT64_MAX);
-    if (exact && limit && *limit > 0 && !p_state.memory_[p_to.target_].unknown_)
+    text.Forget(p_to.drifts_ ? INT64_MIN : p_to.offset_, INT64_MAX);
+    const auto high = Bounds(p_state.memory_[p_to.target_], p_to).high_;
+    if (!p_op.extent_ && !exact && high && !p_state.memory_[p_to.target_].bounds_reported_ &&
+        !p_state.memory_[p_to.target_].unknown_ &&
+        (p_to.drifts_ || p_op.maximum_ < 0 || p_to.offset_ + p_op.maximum_ >= *high))
+    {
+      Gap(p_state, "unknown string length");
+    }
+    if (!p_to.drifts_ && exact && limit && *limit > 0 && !p_state.memory_[p_to.target_].unknown_)
     {
       const auto kept = std::min(total, *limit - 1);
       const auto end = p_to.offset_ + kept * p_op.bytes_;
@@ -1398,12 +1910,26 @@ void Engine::Format(State &p_state, const Instruction &p_op, const Value &p_to, 
         exact ? Value{.integer_ = total} : Value{.predicate_ = p_state.next_predicate_++};
     if (const auto key = p_state.slots_[p_out].predicate_; key)
     {
-      p_state.intervals_[key].low_ = -1;
+      // A short narrow text of numbers always fits in memory. Output to a stream can
+      // fail, and so can a wide text that is cut off.
+      const bool fails = !p_to.target_ || p_op.bytes_ > 1 || p_op.maximum_ < 0;
+      p_state.intervals_[key].low_ = fails ? -1 : 0;
       if (p_op.maximum_ >= 0)
       {
         // The result is the untruncated length, a common source of bad indices.
         p_state.intervals_[key].high_ = p_op.maximum_;
-        p_state.inputs_.insert(key);
+        const auto full = [&](int p_slot)
+        {
+          const auto &value = p_state.slots_[frame.slots_[p_slot]];
+          const auto range = Span(p_state, value.predicate_);
+          return !Known(p_state, value) && value.predicate_ && !value.inverted_ &&
+                 range.high_ >= INT32_MAX && (!range.low_ || range.low_ <= INT32_MIN);
+        };
+        // A checked number may print fewer digits than its type allows.
+        if (std::ranges::all_of(p_op.numbers_, full))
+        {
+          p_state.inputs_.insert(key);
+        }
       }
     }
   }
@@ -1416,6 +1942,12 @@ void Engine::Construct(State &p_state, const Instruction &p_op, const Value &p_a
     return;
   }
   auto &block = p_state.memory_[p_address.target_];
+  if (p_address.drifts_)
+  {
+    block.text_.Clear();
+    block.cells_.clear();
+    return;
+  }
   const auto count = p_op.extent_
                          ? p_state.slots_[p_state.frames_.back().slots_[p_op.extent_]].integer_
                          : std::optional<std::int64_t>(1);
@@ -1427,13 +1959,13 @@ void Engine::Construct(State &p_state, const Instruction &p_op, const Value &p_a
                        : INT64_MAX;
   block.text_.Forget(begin, end);
   ForgetCells(block, begin, end);
-  block.dead_objects_.erase(block.dead_objects_.lower_bound(begin),
-                            block.dead_objects_.lower_bound(end));
+  std::erase_if(block.dead_objects_,
+                [&](const auto &p_dead) { return p_dead.first < end && p_dead.second > begin; });
   // The new object starts with fresh members. An owner that was never destroyed
   // stays in its old slot, where nothing can release it.
   for (auto item = block.fields_.begin(); item != block.fields_.end();)
   {
-    if (item->first.first < begin || item->first.first >= end)
+    if (!Within(block, item->first.first, item->second, begin, end))
     {
       ++item;
       continue;
@@ -1452,7 +1984,7 @@ void Engine::Store(State &p_state, const Instruction &p_op, Value p_address, int
   auto &block = p_state.memory_[p_address.target_];
   if (p_op.extent_)
   {
-    const auto index = slots[p_state.frames_.back().slots_[p_op.extent_]].integer_;
+    const auto index = Known(p_state, slots[p_state.frames_.back().slots_[p_op.extent_]]);
     std::int64_t bytes{};
     if (!index || __builtin_mul_overflow(*index, p_op.bytes_, &bytes) ||
         __builtin_add_overflow(p_address.offset_, bytes, &p_address.offset_))
@@ -1466,9 +1998,61 @@ void Engine::Store(State &p_state, const Instruction &p_op, Value p_address, int
       return;
     }
   }
+  if (p_address.drifts_)
+  {
+    // The write can land on any element.
+    block.text_.Clear();
+    block.cells_.clear();
+    for (const auto &[key, slot] : block.fields_)
+    {
+      if (!slots[slot].owns_)
+      {
+        Escape(p_state, slots[slot], false);
+        Forget(p_state, slot);
+      }
+    }
+    if (p_op.kind_ == Kind::Raw || p_op.kind_ == Kind::Borrow)
+    {
+      Escape(p_state, slots[p_source], false);
+    }
+    return;
+  }
+  bool split = false;
   if (!p_address.member_ && p_op.bytes_)
   {
     const auto end = p_address.offset_ + p_op.bytes_;
+    const auto partial = [&](int p_slot, std::int64_t p_low, std::int64_t p_high)
+    {
+      if (p_low < end && p_high > p_address.offset_ &&
+          (p_low != p_address.offset_ || p_high != end) && !slots[p_slot].owns_)
+      {
+        const auto known = slots[p_slot].integer_, byte = slots[p_source].integer_;
+        const auto shift = (p_address.offset_ - p_low) * 8;
+        if (known && byte && p_low <= p_address.offset_ && p_high >= end && p_high - p_low <= 4)
+        {
+          // Every supported target stores the lowest byte first.
+          const auto mask = ((std::int64_t{1} << (p_op.bytes_ * 8)) - 1) << shift;
+          const auto bits = (*known & ~mask) | ((*byte << shift) & mask);
+          const auto width = (p_high - p_low) * 8;
+          const auto sign = std::int64_t{1} << (width - 1);
+          slots[p_slot].integer_ = ((bits & (sign * 2 - 1)) ^ sign) - sign;
+        }
+        else
+        {
+          Forget(p_state, p_slot);
+        }
+        return true;
+      }
+      return false;
+    };
+    for (const auto &[slot, range] : block.extents_)
+    {
+      partial(slot, range.first, range.second);
+    }
+    if (block.binding_ && block.bytes_)
+    {
+      split = partial(block.binding_, 0, *block.bytes_);
+    }
     const auto &value = slots[p_source].integer_;
     ForgetCells(block, p_address.offset_, end);
     if (p_op.kind_ == Kind::Plain && p_address.target_ && !block.unknown_ &&
@@ -1489,7 +2073,7 @@ void Engine::Store(State &p_state, const Instruction &p_op, Value p_address, int
       block.text_.Zero(p_address.offset_, end);
     }
   }
-  auto binding = Binding(block, p_address);
+  auto binding = split ? 0 : Binding(block, p_address);
   if (!binding && p_op.kind_ == Kind::Raw && p_address.target_ && !block.unknown_ &&
       (block.family_ == Family::Array || block.family_ == Family::C))
   {
@@ -1505,7 +2089,7 @@ void Engine::Store(State &p_state, const Instruction &p_op, Value p_address, int
       InvalidateAliases(p_state, binding);
     }
   }
-  else if (p_op.kind_ == Kind::Raw || p_op.kind_ == Kind::Borrow)
+  else if (p_op.text_ != "optional" && (p_op.kind_ == Kind::Raw || p_op.kind_ == Kind::Borrow))
   {
     Escape(p_state, slots[p_source], false);
     Gap(p_state, "indirect store");
@@ -1544,15 +2128,24 @@ void Engine::Opaque(State &p_state, const Instruction &p_op, int p_out)
   InvalidateExposed(p_state);
   for (auto &block : p_state.memory_)
   {
-    if (block.family_ == Family::External || block.family_ == Family::Static)
+    if (block.family_ == Family::External || block.shared_)
     {
       block.cells_.clear();
+      block.text_.Clear();
+    }
+    if (block.shared_)
+    {
+      for (const auto &[key, slot] : block.fields_)
+      {
+        Escape(p_state, slots[slot], true);
+        Forget(p_state, slot);
+      }
     }
   }
   for (const auto arg : p_op.args_)
   {
     // The callee may have been given the number to validate it.
-    p_state.inputs_.erase(slots[frame.slots_[arg]].predicate_);
+    Trust(p_state, slots[frame.slots_[arg]]);
     Escape(p_state, slots[frame.slots_[arg]], true);
   }
   for (const auto arg : p_op.mutable_scalars_)
@@ -1573,11 +2166,265 @@ void Engine::Opaque(State &p_state, const Instruction &p_op, int p_out)
     p_state.origins_[slots[p_out].predicate_] = p_op.origin_;
   }
 }
+// An alias that may be null still names its object. Operations that follow the
+// pointer, or that decided it is not null, act on that object.
+void Engine::Resolve(State &p_state, int p_slot, const Location &p_at)
+{
+  const auto &value = p_state.slots_[p_slot];
+  if (!p_slot || value.target_ || value.integer_ || value.inverted_ || !value.predicate_ ||
+      !p_state.pointees_.contains(value.predicate_))
+  {
+    return;
+  }
+  const auto known = p_state.conditions_.find(value.predicate_);
+  if (known != p_state.conditions_.end() && known->second)
+  {
+    Materialize(p_state, p_slot, p_at);
+  }
+}
+// The result of a search or a copy points into the memory it was given.
+void Engine::Alias(State &p_state, const Instruction &p_op, int p_source, int p_out)
+{
+  const auto origin = p_state.slots_[p_source];
+  if (origin.integer_ || !Materialize(p_state, p_source, p_op.at_))
+  {
+    p_state.slots_[p_out] = Value{.predicate_ = p_state.next_predicate_++};
+    return;
+  }
+  auto value = Borrow(p_state.slots_[p_source]);
+  const bool inside = p_op.text_ == "inside";
+  value.drifts_ |= inside;
+  value.predicate_ = 0;
+  if (p_op.number_ && !value.member_)
+  {
+    value.predicate_ = p_state.next_predicate_++;
+    p_state.pointees_[value.predicate_] = value.target_;
+    if (inside && !p_state.memory_[value.target_].text_.Empty())
+    {
+      p_state.contents_.insert(value.predicate_);
+    }
+    value.target_ = 0;
+  }
+  p_state.slots_[p_out] = value;
+}
+void Engine::Convert(State &p_state, const Instruction &p_op, int p_source, int p_out)
+{
+  auto &slots = p_state.slots_;
+  const auto a = slots[p_source];
+  const auto bits = p_op.number_;
+  const bool is_signed = p_op.text_ == "signed";
+  if (a.unknown_length_)
+  {
+    slots[p_out] = Value{.unknown_length_ = true};
+    return;
+  }
+  if (a.integer_ && p_op.text_ == "bool")
+  {
+    slots[p_out] = Value{.integer_ = *a.integer_ != 0};
+    return;
+  }
+  if (a.integer_ && bits > 0 && bits < 63)
+  {
+    const auto modulus = std::int64_t{1} << bits;
+    auto result = *a.integer_ & (modulus - 1);
+    if (is_signed && result >= modulus / 2)
+    {
+      result -= modulus;
+    }
+    slots[p_out] = Value{.integer_ = result};
+    return;
+  }
+  if (a.integer_)
+  {
+    slots[p_out] = p_op.text_ == "unsigned" && *a.integer_ < 0 ? Value{} : a;
+    return;
+  }
+  // The result of a test is already zero or one.
+  if (p_op.text_ == "bool" || a.inverted_ || a.case_source_ ||
+      (a.predicate_ && p_state.comparisons_.contains(a.predicate_)))
+  {
+    slots[p_out] = a;
+    return;
+  }
+  if (a.target_)
+  {
+    slots[p_out] = Value{};
+    return;
+  }
+  if (!a.predicate_)
+  {
+    slots[p_source].predicate_ = p_state.next_predicate_++;
+  }
+  const auto key = slots[p_source].predicate_;
+  const auto type = TypeRange(is_signed ? -bits : bits);
+  if (p_op.domain_ == 1)
+  {
+    const auto truth = Result(p_state, "bool", key, 0, 0);
+    p_state.links_[truth] = {Link::Kind::Truth, key, 0};
+    p_state.domains_[truth] = {0, 1};
+    slots[p_out] = Value{.predicate_ = truth};
+    return;
+  }
+  if (const auto range = Span(p_state, key); Inside(range, type))
+  {
+    slots[p_out] = slots[p_source];
+    return;
+  }
+  if (p_source == p_out && bits >= 32)
+  {
+    // The result of arithmetic in its own type. Signed overflow is not allowed.
+    auto &domain = p_state.domains_[key];
+    domain = is_signed ? Both(domain, type) : type;
+    if (!is_signed)
+    {
+      p_state.intervals_.erase(key);
+    }
+    return;
+  }
+  const auto result = Result(p_state, "cast", key, is_signed ? -bits : bits, 0);
+  const bool widens = p_op.domain_ && bits >= std::abs(p_op.domain_);
+  p_state.links_[result] = {widens ? Link::Kind::Cast : Link::Kind::Truncated, key, 0};
+  p_state.domains_[result] = type;
+  if (!widens && Tainted(p_state, key))
+  {
+    // A check on this part does not say anything about the whole, or the reverse.
+    p_state.inputs_.insert(result);
+  }
+  slots[p_out] = Value{.predicate_ = result};
+}
+void Engine::Compound(State &p_state, const Instruction &p_op, int p_source, int p_right, int p_out)
+{
+  auto &slots = p_state.slots_;
+  const auto &op = p_op.text_;
+  const auto b = Known(p_state, slots[p_right]);
+  const bool small = b && *b >= INT32_MIN && *b <= INT32_MAX;
+  if (p_op.kind_ == Kind::Raw)
+  {
+    const auto delta = small ? *b * p_op.bytes_ * (op == "+=" ? 1 : -1) : 0;
+    std::int64_t offset{};
+    if (!small || !p_op.bytes_)
+    {
+      Materialize(p_state, p_source, p_op.at_);
+    }
+    const auto a = slots[p_source];
+    InvalidateAliases(p_state, p_out);
+    if (small && p_op.bytes_ && !__builtin_add_overflow(a.offset_, delta, &offset))
+    {
+      slots[p_out] = a;
+      slots[p_out].offset_ = offset;
+      LeaveMember(p_state.memory_[a.target_], slots[p_out], delta);
+    }
+    else if (a.target_ && !a.member_ && !a.owns_)
+    {
+      slots[p_out] = a;
+      slots[p_out].drifts_ = true;
+    }
+    else
+    {
+      slots[p_out] = {};
+      Gap(p_state, "symbolic offset");
+      Escape(p_state, a, false);
+    }
+    return;
+  }
+  const auto a = slots[p_source], other = slots[p_right];
+  const auto left = a.target_ ? a.integer_ : Known(p_state, a);
+  slots[p_out] = {};
+  if (a.unknown_length_ || other.unknown_length_)
+  {
+    slots[p_out].unknown_length_ = true;
+    return;
+  }
+  const auto symbolic = [](const Value &p_value)
+  {
+    return p_value.predicate_ && !p_value.integer_ && !p_value.inverted_ && !p_value.target_ &&
+           !p_value.case_source_;
+  };
+  if (!left || !b)
+  {
+    const bool swapped =
+        left && (op == "+=" || op == "*=" || op == "&=" || op == "|=" || op == "^=");
+    const auto &number = swapped ? other : a;
+    const auto constant = swapped ? left : b;
+    if (!symbolic(number) || (!constant && !symbolic(other)))
+    {
+      slots[p_out].predicate_ = p_state.next_predicate_++;
+      return;
+    }
+    const auto key = constant
+                         ? Result(p_state, op, number.predicate_, *constant, p_op.domain_)
+                         : Result(p_state, op + "?", a.predicate_, other.predicate_, p_op.domain_);
+    slots[p_out].predicate_ = key;
+    if (const auto range =
+            constant ? Combine(op, Span(p_state, number.predicate_), *constant) : std::nullopt;
+        range)
+    {
+      const bool moves = op == "+=" || op == "-=";
+      p_state.domains_[key] = *range;
+      p_state.links_[key] = {moves ? Link::Kind::Shifted : Link::Kind::Tainted, number.predicate_,
+                             op == "-=" ? -*constant
+                             : moves    ? *constant
+                                        : 0};
+    }
+    return;
+  }
+  if (*left < INT32_MIN || *left > INT32_MAX || !small)
+  {
+    return;
+  }
+  const auto n = *left;
+  auto &result = slots[p_out].integer_;
+  if (op == "+=")
+  {
+    result = n + *b;
+  }
+  else if (op == "-=")
+  {
+    result = n - *b;
+  }
+  else if (op == "*=")
+  {
+    result = n * *b;
+  }
+  else if (op == "&=")
+  {
+    result = n & *b;
+  }
+  else if (op == "|=")
+  {
+    result = n | *b;
+  }
+  else if (op == "^=")
+  {
+    result = n ^ *b;
+  }
+  else if (op == "%=" && *b)
+  {
+    result = n % *b;
+  }
+  else if (op == "/=" && *b)
+  {
+    result = n / *b;
+  }
+  else if (op == ">>=" && n >= 0 && *b >= 0 && *b < 32)
+  {
+    result = n >> *b;
+  }
+  else if (op == "<<=" && n >= 0 && *b >= 0 && *b < 32)
+  {
+    result = n << *b;
+  }
+}
 void Engine::Execute(State &p_state, const Instruction &p_op)
 {
   auto &frame = p_state.frames_.back();
   const int out = frame.slots_[p_op.out_], source = frame.slots_[p_op.a_],
             right = frame.slots_[p_op.b_];
+  const bool indexed = p_op.op_ == Op::Use || p_op.op_ == Op::Read || p_op.op_ == Op::Offset;
+  Limit(p_state, indexed ? right : source, p_op.domain_);
+  Limit(p_state, right, p_op.right_domain_);
+  Resolve(p_state, source, p_op.at_);
+  Resolve(p_state, right, p_op.at_);
   const Value a = p_state.slots_[source];
   auto &slots = p_state.slots_;
   if (trace_)
@@ -1648,8 +2495,14 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       break;
     }
     auto &block = p_state.memory_[a.target_];
-    const auto bytes = p_op.extent_ ? slots[frame.slots_[p_op.extent_]].integer_ : std::nullopt;
-    if (bytes)
+    const auto bytes =
+        p_op.extent_ && !a.drifts_ ? slots[frame.slots_[p_op.extent_]].integer_ : std::nullopt;
+    if (p_op.text_ == "bytes")
+    {
+      // A copy of the text follows, or already happened.
+      ForgetCells(block, bytes ? a.offset_ : INT64_MIN, bytes ? a.offset_ + *bytes : INT64_MAX);
+    }
+    else if (bytes)
     {
       block.text_.Forget(a.offset_, a.offset_ + *bytes);
       ForgetCells(block, a.offset_, a.offset_ + *bytes);
@@ -1716,7 +2569,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   case Op::Field:
   {
-    if (a.unknown_element_)
+    if (a.unknown_element_ || a.drifts_)
     {
       const auto scratch = frame.base_ + p_op.out_ - 1;
       frame.slots_[p_op.out_] = scratch;
@@ -1756,6 +2609,11 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       break;
     }
     const bool assign = p_op.text_ == "assign";
+    if (a.drifts_ || slots[out].drifts_)
+    {
+      Abandon(p_state, "unknown record copy");
+      break;
+    }
     if (!Materialize(p_state, source, p_op.at_) || !Materialize(p_state, out, p_op.at_))
     {
       if (assign)
@@ -1833,159 +2691,38 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     frame.stack_blocks_.push_back(slots[out].target_);
     break;
   case Op::Convert:
-  {
-    const auto bits = p_op.number_;
-    if (!a.integer_)
-    {
-      // In-place unsigned arithmetic translated the case predicates in Add.
-      const bool arithmetic = source == out && bits >= 32 && p_op.text_ == "unsigned";
-      const auto interval = p_state.intervals_.find(a.predicate_);
-      const bool signed_result = p_op.text_ == "signed";
-      const auto limit = std::int64_t{1} << std::clamp(bits - signed_result, 0, 62);
-      const bool fits = interval != p_state.intervals_.end() && !a.inverted_ &&
-                        interval->second.low_ >= (signed_result ? -limit : 0) &&
-                        interval->second.high_ < limit;
-      if (!fits && arithmetic && interval != p_state.intervals_.end())
-      {
-        p_state.intervals_.erase(interval);
-      }
-      slots[out] = (fits || arithmetic || p_op.text_ == "bool") ? a : Value{};
-      slots[out].unknown_length_ = a.unknown_length_;
-      if (!slots[out].predicate_ && p_state.inputs_.contains(a.predicate_))
-      {
-        slots[out].predicate_ = p_state.next_predicate_++;
-        p_state.inputs_.insert(slots[out].predicate_);
-      }
-    }
-    else if (p_op.text_ == "bool")
-    {
-      slots[out] = Value{.integer_ = *a.integer_ != 0};
-    }
-    else if (bits > 0 && bits < 63)
-    {
-      const auto modulus = std::int64_t{1} << bits;
-      auto result = *a.integer_ & (modulus - 1);
-      if (p_op.text_ == "signed" && result >= modulus / 2)
-      {
-        result -= modulus;
-      }
-      slots[out] = Value{.integer_ = result};
-    }
-    else
-    {
-      slots[out] = (p_op.text_ == "unsigned" && *a.integer_ < 0) ? Value{} : a;
-    }
+    Convert(p_state, p_op, source, out);
     break;
-  }
   case Op::Compound:
-  {
-    const auto b = Known(p_state, slots[right]);
-    const auto &op = p_op.text_;
-    const bool input =
-        p_state.inputs_.contains(a.predicate_) || p_state.inputs_.contains(slots[right].predicate_);
-    if (p_op.kind_ == Kind::Raw)
-    {
-      InvalidateAliases(p_state, out);
-    }
-    slots[out] = {};
-    if (!b || *b < INT32_MIN || *b > INT32_MAX)
-    {
-      if (p_op.kind_ == Kind::Raw)
-      {
-        Gap(p_state, "symbolic offset");
-        Escape(p_state, a, false);
-      }
-      break;
-    }
-    if (p_op.kind_ == Kind::Raw)
-    {
-      const auto delta = *b * p_op.bytes_ * (op == "+=" ? 1 : -1);
-      std::int64_t offset{};
-      if (p_op.bytes_ && !__builtin_add_overflow(a.offset_, delta, &offset))
-      {
-        slots[out] = a;
-        slots[out].offset_ = offset;
-      }
-      else
-      {
-        Gap(p_state, "symbolic offset");
-        Escape(p_state, a, false);
-      }
-      break;
-    }
-    const auto left = a.inverted_ || a.target_ ? a.integer_ : Known(p_state, a);
-    if (!left || *left < INT32_MIN || *left > INT32_MAX)
-    {
-      const auto predicate = p_state.next_predicate_++;
-      if (input)
-      {
-        p_state.inputs_.insert(predicate);
-      }
-      slots[out].predicate_ = predicate;
-      const auto old = p_state.intervals_.find(a.predicate_);
-      const bool positive = old != p_state.intervals_.end() && old->second.low_ >= 0;
-      if (op == "&=" && *b >= 0)
-      {
-        p_state.intervals_[predicate] = {0, *b};
-      }
-      else if (op == "%=" && *b > 0)
-      {
-        p_state.intervals_[predicate] = {positive || p_op.number_ ? 0 : 1 - *b, *b - 1};
-      }
-      break;
-    }
-    const auto n = *left;
-    auto &result = slots[out].integer_;
-    if (op == "+=")
-    {
-      result = n + *b;
-    }
-    else if (op == "-=")
-    {
-      result = n - *b;
-    }
-    else if (op == "*=")
-    {
-      result = n * *b;
-    }
-    else if (op == "&=")
-    {
-      result = n & *b;
-    }
-    else if (op == "|=")
-    {
-      result = n | *b;
-    }
-    else if (op == "^=")
-    {
-      result = n ^ *b;
-    }
-    else if (op == "%=" && *b)
-    {
-      result = n % *b;
-    }
-    else if (op == "/=" && *b)
-    {
-      result = n / *b;
-    }
-    else if (op == ">>=" && n >= 0 && *b >= 0 && *b < 32)
-    {
-      result = n >> *b;
-    }
-    else if (op == "<<=" && n >= 0 && *b >= 0 && *b < 32)
-    {
-      result = n << *b;
-    }
+    Compound(p_state, p_op, source, right, out);
     break;
-  }
+  case Op::Alias:
+    Alias(p_state, p_op, source, out);
+    break;
   case Op::Multiply:
   {
-    const auto b = slots[right].integer_;
+    const auto first = Known(p_state, a), second = Known(p_state, slots[right]);
     slots[out] = {};
-    if (a.integer_ && b && *a.integer_ >= 0 && *b >= 0 &&
-        (*b == 0 || *a.integer_ <= INT32_MAX / *b))
+    if (first && second && *first >= 0 && *second >= 0 &&
+        (*second == 0 || *first <= INT32_MAX / *second))
     {
-      slots[out].integer_ = *a.integer_ * *b;
+      slots[out].integer_ = *first * *second;
+    }
+    else if (first || second)
+    {
+      // A number times a constant is still limited by the checks on the number.
+      const auto &number = first ? slots[right] : a;
+      const auto constant = first ? *first : *second;
+      if (number.predicate_ && !number.inverted_ && !number.target_)
+      {
+        const auto key = Result(p_state, "*=", number.predicate_, constant, p_op.domain_);
+        if (const auto range = Combine("*=", Span(p_state, number.predicate_), constant); range)
+        {
+          p_state.domains_[key] = *range;
+          p_state.links_[key] = {Link::Kind::Tainted, number.predicate_, 0};
+        }
+        slots[out].predicate_ = key;
+      }
     }
     break;
   }
@@ -2065,11 +2802,15 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Read:
   {
     // Reads the number stored at an address. An address itself is never its value.
-    const auto index = p_op.b_ ? slots[right].integer_ : std::optional<std::int64_t>(0);
+    const auto index = p_op.b_ ? Known(p_state, slots[right]) : std::optional<std::int64_t>(0);
     Value result{.predicate_ = p_state.next_predicate_++};
     if (!index || *index < INT32_MIN || *index > INT32_MAX ||
-        !Materialize(p_state, source, p_op.at_))
+        !Materialize(p_state, source, p_op.at_) || slots[source].drifts_)
     {
+      if (slots[source].target_ && !p_state.memory_[slots[source].target_].text_.Empty())
+      {
+        p_state.contents_.insert(result.predicate_);
+      }
       slots[out] = result;
       break;
     }
@@ -2098,6 +2839,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
           result.integer_ = 0;
         }
         p_state.conditions_[result.predicate_] = !*zero;
+        p_state.contents_.insert(result.predicate_);
       }
       ForgetCells(block, address.offset_, address.offset_ + p_op.bytes_);
       block.cells_[address.offset_] = {p_op.bytes_, result};
@@ -2115,14 +2857,23 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     Fill(p_state, p_op, a);
     break;
   case Op::CopyText:
-    CopyText(p_state, p_op, a, slots[right]);
-    break;
   case Op::Format:
-    Format(p_state, p_op, a, out);
+    on_text_ = true;
+    if (p_op.op_ == Op::Format)
+    {
+      Format(p_state, p_op, a, out);
+    }
+    else
+    {
+      CopyText(p_state, p_op, a, slots[right]);
+    }
+    on_text_ = false;
+    p_state.memory_[a.target_].written_ = p_state.step_;
     break;
   case Op::Offset:
   {
-    const auto index = right ? slots[right].integer_ : std::optional<std::int64_t>(p_op.number_);
+    const auto index =
+        right ? Known(p_state, slots[right]) : std::optional<std::int64_t>(p_op.number_);
     if (p_op.text_ == "member")
     {
       if (!Materialize(p_state, source, p_op.at_))
@@ -2159,6 +2910,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       Abandon(p_state, "pointer offset overflow");
     }
+    if (p_op.text_.empty() || p_op.text_ == "offset")
+    {
+      LeaveMember(p_state.memory_[a.target_], slots[out], slots[out].offset_ - a.offset_);
+    }
     break;
   }
   case Op::Use:
@@ -2173,14 +2928,15 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     Free(p_state, slots[source], p_op.family_, p_op.at_);
     break;
   case Op::EndObject:
-    if (a.target_ && !a.member_)
+    if (a.target_ && !a.member_ && !a.drifts_)
     {
       auto &block = p_state.memory_[a.target_];
-      block.dead_objects_.insert(a.offset_);
+      const auto end = a.offset_ + std::max(1, p_op.bytes_);
+      block.dead_objects_[a.offset_] = end;
       block.died_ = p_state.step_;
       for (const auto &[key, slot] : block.fields_)
       {
-        if (key.first == a.offset_ && !p_state.stop_)
+        if (Within(block, key.first, slot, a.offset_, end) && !p_state.stop_)
         {
           Drop(p_state, slot, p_op.at_);
         }
@@ -2249,30 +3005,26 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       slots[out] = a;
     }
-    else if (a.integer_)
+    else if (const auto number = a.target_ ? a.integer_ : Known(p_state, a); number)
     {
-      slots[out] = Value{.integer_ = *a.integer_ + p_op.number_};
+      slots[out] = Value{.integer_ = *number + p_op.number_};
     }
     else if (a.predicate_ && !a.inverted_)
     {
       // Transfer previously tested equalities through a constant translation.
-      const auto key = p_state.next_predicate_++;
+      const auto type = TypeRange(p_op.domain_);
+      const auto moved = Shift(Span(p_state, a.predicate_), p_op.number_);
+      const auto key = Result(p_state, "+=", a.predicate_, p_op.number_, p_op.domain_);
       slots[out] = Value{.predicate_ = key};
-      if (const auto old = p_state.intervals_.find(a.predicate_); old != p_state.intervals_.end())
+      p_state.links_[key] = {Link::Kind::Shifted, a.predicate_, p_op.number_};
+      p_state.domains_[key] = type;
+      if (type.low_ < 0 || Inside(moved, type))
       {
-        auto moved = old->second;
-        for (auto *end : {&moved.low_, &moved.high_})
+        p_state.domains_[key] = Both(type, moved);
+        if (p_state.intervals_.contains(a.predicate_))
         {
-          if (*end != INT64_MIN && *end != INT64_MAX)
-          {
-            *end += p_op.number_;
-          }
+          p_state.intervals_[key] = Both(type, moved);
         }
-        p_state.intervals_[key] = moved;
-      }
-      if (p_state.inputs_.contains(a.predicate_))
-      {
-        p_state.inputs_.insert(key);
       }
       for (auto it = p_state.cases_.lower_bound({a.predicate_, INT32_MIN});
            it != p_state.cases_.end() && it->first.first == a.predicate_; ++it)

@@ -1,7 +1,10 @@
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 void Observe(int);
 void ScalarLeak()
 {
@@ -1408,3 +1411,215 @@ void CopyShortName()
   char dest[3];
   __builtin_strcpy(dest, names[0]);
 } // ok
+int IndexCheckedInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  int index = std::atoi(text);
+  if (index < 0 || index >= 4)
+  {
+    return 0;
+  }
+  return data[index];
+} // ok
+int IndexMaskedInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  return text ? data[std::atoi(text) & 3] : 0;
+} // ok
+int IndexCheckedCopy()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  int index = std::atoi(text);
+  unsigned copy = static_cast<unsigned>(index);
+  return copy < 4 ? data[index] : 0;
+} // ok
+int IndexHalfCheckedInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  int index = std::atoi(text);
+  return index < 4 ? data[index] : 0;
+} // CC009
+int IndexOffByOneInput()
+{
+  static const int data[4] = {1, 2, 3, 4};
+  const char *text = std::getenv("INDEX");
+  if (!text)
+  {
+    return 0;
+  }
+  unsigned index = std::strtoul(text, nullptr, 10);
+  return index <= 4 ? data[index] : 0;
+} // CC009
+struct Part
+{
+  int value;
+  ~Part()
+  {
+    value = 0;
+  } // ok
+};
+struct Assembly
+{
+  Part first;
+  Part second;
+};
+int UseSiblingOfDeadPart(Assembly *p_assembly)
+{
+  p_assembly->first.~Part();
+  int value = p_assembly->second.value;
+  new (&p_assembly->first) Part{3};
+  return value;
+} // ok
+int UseDeadPart(Assembly *p_assembly)
+{
+  p_assembly->first.~Part();
+  int value = p_assembly->first.value;
+  new (&p_assembly->first) Part{3};
+  return value;
+} // CC001
+int UseReplacedPart(Assembly *p_assembly)
+{
+  p_assembly->first.~Part();
+  new (&p_assembly->first) Part{3};
+  return p_assembly->first.value;
+} // ok
+struct PartSlot
+{
+  alignas(Part) unsigned char storage[sizeof(Part)];
+  bool filled = false;
+  void Fill()
+  {
+    new (storage) Part{1};
+    filled = true;
+  } // ok
+  void Reset()
+  {
+    if (filled)
+    {
+      reinterpret_cast<Part *>(storage)->~Part();
+      filled = false;
+    }
+  } // ok
+};
+void ResetSlotTwice()
+{
+  PartSlot slot;
+  slot.Fill();
+  slot.Reset();
+  slot.Reset();
+} // ok
+void ReleaseThroughStoredEnd()
+{
+  char *text = static_cast<char *>(std::malloc(8));
+  if (!text)
+  {
+    return;
+  }
+  std::strcpy(text, "12");
+  char *end = nullptr;
+  long value = std::strtol(text, &end, 10);
+  *end = static_cast<char>(value);
+  std::free(text);
+  *end = 0;
+} // CC001
+void ReleaseInHandler(int p_count)
+{
+  int *value = new int(1);
+  delete value;
+  try
+  {
+    int *more = new int[p_count];
+    delete[] more;
+  }
+  catch (const std::bad_alloc &)
+  {
+    *value = 2;
+  }
+} // partial:exception handler
+struct Link
+{
+  int payload;
+  int node;
+};
+void ReleaseContainer()
+{
+  Link *link = new Link{1, 2};
+  int *node = &link->node;
+  Link *owner = reinterpret_cast<Link *>(reinterpret_cast<char *>(node) - offsetof(Link, node));
+  delete owner;
+} // ok
+void ReleaseOnFlag(unsigned p_flags)
+{
+  int *value = nullptr;
+  if (p_flags & 1)
+  {
+    value = new int(1);
+  }
+  if (p_flags & 1)
+  {
+    delete value;
+  }
+} // ok
+void LeakOnOtherFlag(unsigned p_flags)
+{
+  int *value = nullptr;
+  if (p_flags & 1)
+  {
+    value = new int(1);
+  }
+  if (p_flags & 2)
+  {
+    delete value;
+  }
+} // CC006
+void KeepSizeThroughCast(int p_count)
+{
+  int *value = p_count > 0 ? new int(1) : nullptr;
+  std::size_t count = p_count;
+  if (p_count > 0 && count > 0)
+  {
+    delete value;
+  }
+} // ok
+void EndAtPrintedLength(int p_value)
+{
+  char text[8];
+  int length = std::snprintf(text, sizeof text, "%d-%d", p_value, p_value);
+  if (length < static_cast<int>(sizeof text))
+  {
+    text[length] = 0;
+  }
+} // ok
+void EndPastPrintedLength(int p_value)
+{
+  char text[8];
+  int length = std::snprintf(text, sizeof text, "%d-%d", p_value, p_value);
+  text[length] = 0;
+} // CC009
+void GrowWhenFull(int p_count, int p_capacity)
+{
+  int *data = new int[4]{};
+  if (p_count == p_capacity)
+  {
+    delete[] data;
+    data = new int[16]{};
+  }
+  data[8] = 1;
+  delete[] data;
+} // partial:symbolic comparison

@@ -27,7 +27,7 @@ if(CPPCATCH_FRONTEND)
     add_test(NAME race_pairs COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/race_pairs.py
       --attempts 0 --binary $<TARGET_FILE:cppcatch> --output ${CMAKE_CURRENT_BINARY_DIR}/race-pairs-static.json)
     add_test(NAME memory_pairs COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/memory_pairs.py
-      --no-oracle --minimum-hits 44 --binary $<TARGET_FILE:cppcatch> --output ${CMAKE_CURRENT_BINARY_DIR}/memory-pairs-static.json)
+      --no-oracle --minimum-hits 45 --binary $<TARGET_FILE:cppcatch> --output ${CMAKE_CURRENT_BINARY_DIR}/memory-pairs-static.json)
   endif()
 endif()
 if(BUILD_TESTING)

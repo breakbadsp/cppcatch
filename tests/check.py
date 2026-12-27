@@ -398,6 +398,63 @@ void PrintReleased()
     assert [line(f) for f in alone["findings"]] == [42] and {f["name"]: f["status"] for f in alone["functions"]}["Twice"] == "partial", alone
 
 
+def check_shared_names(directory):
+    """A repeated external name keeps every body, whatever the order of the files."""
+    first = directory / "first.cpp"
+    first.write_text("""int limits[2] = {1, 2};
+void Consume(int *) {}
+void Raise() { limits[0] = 4; }
+int main()
+{
+  int *value = new int(1);
+  int result = *value;
+  delete value;
+  return result;
+}
+""")
+    second = directory / "second.cpp"
+    second.write_text("""void Consume(int *value) { delete value; }
+int main()
+{
+  int *value = new int(1);
+  delete value;
+  return *value;
+}
+""")
+    caller = directory / "caller.cpp"
+    caller.write_text("""extern int limits[2];
+void Consume(int *);
+void Raise();
+void PassOn()
+{
+  int *value = new int(1);
+  Consume(value);
+}
+int Raised()
+{
+  int data[4]{};
+  limits[0] = 1;
+  Raise();
+  return data[limits[0]];
+}
+int Lowered()
+{
+  int data[4]{};
+  Raise();
+  limits[0] = 1;
+  return data[limits[0]];
+}
+""")
+    sources = [first, second, caller]
+    for order in (sources, sources[::-1], [second, first, caller]):
+        report = json.loads(run("--json", *order, "--", expected=1).stdout)
+        found = sorted((Path(f["at"].rsplit(":", 2)[0]).name, line(f), f["rule"]) for f in report["findings"])
+        assert found == [("caller.cpp", 14, "CC009"), ("second.cpp", 6, "CC001")], found
+        assert sum(f["name"] == "main" for f in report["functions"]) == 2, report
+        # Nothing says which body the call reaches.
+        assert {f["name"]: f["status"] for f in report["functions"]}["PassOn"] == "partial", report
+
+
 check_suite(fixtures)
 check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
@@ -408,3 +465,4 @@ with tempfile.TemporaryDirectory() as temp:
     check_later_reference_writes(Path(temp))
     check_cleanup(Path(temp))
     check_linking(Path(temp))
+    check_shared_names(Path(temp))

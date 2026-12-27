@@ -29,6 +29,7 @@ build/cppcatch -p build --json src/engine.cpp
 
 Name several source files in one command to follow calls, globals and fields
 between them. A function defined in a file that you leave out stays unknown.
+So does a function that several files define under one external name.
 
 Use trusted build inputs. Run with `--headers` to include project header
 definitions, `--dump-ir` to see branch targets and `--trace` to follow executed
@@ -47,6 +48,8 @@ A loop with an unknown condition runs three times and then leaves, which
 records a `loop unrolling` gap. A switch covering all named enumerators can still receive an unnamed
 value. If only that possibility leads to a leak, CppCatch records an
 `unnamed enum value` gap. Skipped functions have no memory verdict.
+A `catch` block entered from an unknown call is not explored, which records an
+`exception handler` gap. Throws written in the visible code are followed.
 A defect inside a helper that received an object already in a bad state is
 reported at the outermost such call, once for each caller.
 
@@ -65,8 +68,10 @@ byte offset and access width with the size of a modeled array or allocation,
 including C string, formatting and scanning calls whose text length is known.
 Forming a one-past address is allowed. An index read from outside the program
 is reported when a check leaves values that are out of range. Other unknown
-sizes and indices, such as a parameter or the length of a `std::string`, can go
-unchecked even in a completed function.
+sizes and indices, such as a parameter, a sum of two inputs or the length of a
+`std::string`, can go unchecked even in a completed function.
+A path that depends on how two unknown numbers relate gets no CC009, because a
+buffer size and an index from it may never occur together. The function is `partial`.
 
 **CC010** reports a possible race with both access locations and the worker
 launch sites. It looks for overlapping accesses to the same scalar or field

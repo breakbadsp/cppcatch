@@ -92,12 +92,20 @@ the length of a `std::string` is not modelled.
 
 ## Memory sweep
 
-`python3 benchmarks/memory_sweep.py` generates 21,064 functions from
-combinations of allocation, branch, call, release and access, plus string and
-index operations, then compares the verdicts with AddressSanitizer. It takes
-about a minute. Run it after changing `src/engine.cpp` or `src/text.cpp`.
-A false alarm or a silent miss fails the run. An index with an unknown value is
-counted as `unproven index`, because nothing says that a bad value occurs.
+`python3 benchmarks/memory_sweep.py` generates 27,272 functions and compares the
+verdicts with AddressSanitizer and the array bounds check. It takes about two
+minutes, or about one when `--group lifetime text search shared parts` and
+`--group input index` run side by side. Run it after changing the engine, the
+frontend or the library tables. A false alarm or a silent miss fails the run.
+
+An index with an unknown value is counted as `unproven index`, because nothing
+says that a bad value occurs. The `ABSENT` list drops 128 programs whose search
+never succeeds and whose only defect sits behind a successful one. The runtime
+cannot confirm a defect in code that never runs.
+
+The `input`, `search`, `shared` and `parts` groups were added after a review
+found false alarms on checked input, on pointers returned by searches, on global
+arrays and on destroyed members. The first version had no group for them.
 
 ## Race pairs
 
