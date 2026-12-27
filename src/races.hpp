@@ -18,6 +18,9 @@ struct Access
   int step_{};
   bool write_{};
   std::set<int> locks_;
+  int external_type_{};
+  bool reference_{};
+  int field_{};
 };
 struct ThreadTrace
 {
@@ -27,5 +30,5 @@ struct ThreadTrace
   std::string gap_;
   bool candidate_{};
 };
-std::vector<Finding> CheckRaces(const ThreadTrace &p_trace);
+std::vector<Finding> CheckRaces(ThreadTrace &p_trace);
 } // namespace cppcatch

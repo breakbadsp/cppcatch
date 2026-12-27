@@ -21,12 +21,35 @@ bool Concurrent(const ThreadTrace &p_trace, const Access &p_a, const Access &p_b
   return start_a < end_b && start_b < end_a;
 }
 } // namespace
-std::vector<Finding> CheckRaces(const ThreadTrace &p_trace)
+std::vector<Finding> CheckRaces(ThreadTrace &p_trace)
 {
   std::vector<Finding> findings;
   if (!p_trace.gap_.empty())
   {
     return findings;
+  }
+  // A caller can bind two references to the same scalar, global or subobject.
+  std::map<int, std::vector<const Access *>> external;
+  for (const auto &access : p_trace.accesses_)
+  {
+    if (!access.external_type_)
+    {
+      continue;
+    }
+    auto &group = external[access.external_type_];
+    for (const auto *other : group)
+    {
+      if (other->object_ != access.object_ && (other->reference_ || access.reference_) &&
+          (!other->field_ || !access.field_ || other->field_ == access.field_) &&
+          (other->write_ || access.write_) && Concurrent(p_trace, *other, access) &&
+          std::ranges::none_of(other->locks_,
+                               [&](int p_id) { return access.locks_.contains(p_id); }))
+      {
+        p_trace.gap_ = "unresolved data identity";
+        return {};
+      }
+    }
+    group.push_back(&access);
   }
   std::map<int, std::vector<const Access *>> prior;
   std::set<int> reported;

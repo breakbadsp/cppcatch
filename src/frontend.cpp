@@ -2147,7 +2147,7 @@ public:
       results_->Record(fn, Analyze(program, id, trace));
       if (lower.threads_.contains(id))
       {
-        const auto &t = lower.threads_.at(id);
+        auto &t = lower.threads_.at(id);
         auto races = CheckRaces(t);
         results_->findings_.insert(races.begin(), races.end());
         results_->races_.push_back(

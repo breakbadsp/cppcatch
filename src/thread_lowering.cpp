@@ -116,6 +116,7 @@ private:
   const ASTContext *context_;
   ThreadTrace trace_;
   std::map<Object, int> objects_;
+  std::map<const Type *, int> types_;
   int step_{};
   bool atomic_{};
   void Gap(const char *p_reason)
@@ -163,6 +164,14 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr) const
     }
     return {};
   }
+  if (const auto *name = dyn_cast_or_null<DeclRefExpr>(Unwrap(p_expr)))
+  {
+    const auto *binding = dyn_cast<BindingDecl>(name->getDecl());
+    if (binding && isa_and_nonnull<MemberExpr>(binding->getBinding()))
+    {
+      p_expr = binding->getBinding();
+    }
+  }
   const auto *field = dyn_cast_or_null<MemberExpr>(Unwrap(p_expr));
   const auto *member = field ? dyn_cast<FieldDecl>(field->getMemberDecl()) : nullptr;
   if (field && (!member || member->isBitField() || member->getParent()->isUnion() ||
@@ -183,8 +192,10 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr) const
   {
     return {};
   }
+  const auto *original = base;
   base = p_lane.Actual(base);
-  if (base->getTLSKind() != VarDecl::TLS_None || p_lane.private_.contains(base))
+  if ((base->getTLSKind() != VarDecl::TLS_None && original == base && p_lane.id_) ||
+      p_lane.private_.contains(base))
   {
     return {};
   }
@@ -213,14 +224,33 @@ void Builder::AccessAt(Lane &p_lane, ExprPtr p_expr, bool p_write)
   const auto *decl = object.second ? static_cast<const ValueDecl *>(object.second) : object.first;
   if (!decl)
   {
-    if (!Variable(p_expr) && !isa<DeclRefExpr>(Unwrap(p_expr)))
+    const auto *name = dyn_cast<DeclRefExpr>(Unwrap(p_expr));
+    const auto *var = Variable(p_expr);
+    if ((name && isa<EnumConstantDecl>(name->getDecl())) ||
+        (var &&
+         (var->getTLSKind() != VarDecl::TLS_None || p_lane.private_.contains(p_lane.Actual(var)))))
     {
-      Gap("unresolved memory access");
+      return;
     }
-    return;
+    return Gap("unresolved memory access");
   }
-  trace_.accesses_.push_back({At(p_expr->getExprLoc()), decl->getNameAsString(), Id(object),
-                              p_lane.id_, ++step_, p_write, p_lane.locks_});
+  Access access{At(p_expr->getExprLoc()),
+                decl->getNameAsString(),
+                Id(object),
+                p_lane.id_,
+                ++step_,
+                p_write,
+                p_lane.locks_};
+  const auto *base = object.first;
+  access.reference_ = base && isa<ParmVarDecl>(base) && base->getType()->isReferenceType();
+  if (access.reference_ || !base || base->hasGlobalStorage())
+  {
+    const auto *type = decl->getType().getNonReferenceType().getCanonicalType().getTypePtr();
+    access.external_type_ =
+        types_.try_emplace(type, static_cast<int>(types_.size() + 1)).first->second;
+    access.field_ = object.second ? Id({nullptr, object.second}) : 0;
+  }
+  trace_.accesses_.push_back(std::move(access));
 }
 void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstructExpr &p_ctor)
 {
@@ -313,7 +343,7 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
         else if (p_parent.pointers_.contains(var))
         {
           child.pointers_[param] = p_parent.pointers_.at(var);
-          Walk(p_parent, arg, 0);
+          Walk(p_parent, p_ctor.getArg(i + 1), 0);
         }
         else
         {
@@ -322,7 +352,14 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
       }
       else
       {
-        Walk(p_parent, arg, 0);
+        if (arg->isGLValue() && arg->getType()->isScalarType())
+        {
+          AccessAt(p_parent, arg, false);
+        }
+        else
+        {
+          Walk(p_parent, p_ctor.getArg(i + 1), 0);
+        }
       }
       child.private_.insert(param);
       continue;
@@ -422,6 +459,10 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
       {
         continue;
       }
+      if (var->isStaticLocal() && var->hasInit() && !var->hasConstantInitialization())
+      {
+        return Gap("dynamic static initialization");
+      }
       const auto type = StandardType(var->getType());
       const auto *init = Unwrap(var->getInit());
       const auto *ctor = dyn_cast_or_null<CXXConstructExpr>(init);
@@ -451,13 +492,32 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
           guards.push_back(Mutex(p_lane, key));
         }
       }
+      else if (var->getType().isDestructedType() != QualType::DK_none)
+      {
+        return Gap("unmodeled thread destructor");
+      }
       else if (var->getType()->isReferenceType())
       {
+        const auto *original = var->getInit()->IgnoreParens();
+        if (const auto *cleanup = dyn_cast<ExprWithCleanups>(original))
+        {
+          original = cleanup->getSubExpr()->IgnoreParens();
+        }
+        if (isa<MaterializeTemporaryExpr>(original))
+        {
+          Walk(p_lane, original, p_depth + 1);
+          continue;
+        }
         if (!Variable(init))
         {
           return Gap("unresolved alias");
         }
         const auto *target = Variable(init);
+        if (p_lane.id_ && target->getTLSKind() != VarDecl::TLS_None)
+        {
+          p_lane.private_.insert(var);
+          continue;
+        }
         p_lane.aliases_[var] = p_lane.Actual(target);
       }
       else if (var->getType()->isPointerType() && isa_and_nonnull<UnaryOperator>(init) &&
@@ -477,13 +537,27 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
           p_lane.local_mutexes_.insert(var);
         }
       }
-      else if (type != "atomic" && !isa_and_nonnull<LambdaExpr>(init))
+      else if (type == "atomic" && ctor)
+      {
+        for (const auto *arg : ctor->arguments())
+        {
+          Walk(p_lane, arg, p_depth + 1);
+        }
+      }
+      else if (const auto *lambda = dyn_cast_or_null<LambdaExpr>(init))
+      {
+        for (const auto *capture : lambda->capture_inits())
+        {
+          Walk(p_lane, capture, p_depth + 1);
+        }
+      }
+      else
       {
         if (p_lane.id_ && !var->hasGlobalStorage())
         {
           p_lane.private_.insert(var);
         }
-        Walk(p_lane, init, p_depth + 1);
+        Walk(p_lane, var->getInit(), p_depth + 1);
       }
     }
   }
@@ -535,10 +609,32 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
     }
     return;
   }
-  expr = Unwrap(expr);
+  // Binding or discarding an lvalue need not read the stored value.
+  expr = expr->IgnoreParens();
+  if (const auto *cast = dyn_cast<CastExpr>(expr))
+  {
+    const auto *source = cast->getSubExpr()->IgnoreParens();
+    if (cast->getCastKind() == CK_LValueToRValue)
+    {
+      const auto *unary = dyn_cast<UnaryOperator>(source);
+      if (isa<DeclRefExpr, MemberExpr>(source) || (unary && unary->getOpcode() == UO_Deref))
+      {
+        return AccessAt(p_lane, source, false);
+      }
+    }
+    return Walk(p_lane, source, p_depth + 1);
+  }
+  if (const auto *material = dyn_cast<MaterializeTemporaryExpr>(expr))
+  {
+    return Walk(p_lane, material->getSubExpr(), p_depth + 1);
+  }
+  if (const auto *cleanup = dyn_cast<ExprWithCleanups>(expr))
+  {
+    return Walk(p_lane, cleanup->getSubExpr(), p_depth + 1);
+  }
   if (isa<DeclRefExpr, MemberExpr>(expr))
   {
-    return AccessAt(p_lane, expr, false);
+    return;
   }
   if (const auto *binary = dyn_cast<BinaryOperator>(expr))
   {
@@ -561,7 +657,7 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
     }
     if (unary->getOpcode() == UO_Deref)
     {
-      return AccessAt(p_lane, expr, false);
+      return Walk(p_lane, unary->getSubExpr(), p_depth + 1);
     }
     if (unary->getOpcode() == UO_AddrOf)
     {

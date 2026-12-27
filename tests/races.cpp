@@ -277,3 +277,142 @@ void UnknownMutexes(std::mutex &m, std::mutex &n)
   std::lock_guard guard(n);
   ++x;
 } // partial:unresolved lock identity
+int &ReturnReference()
+{
+  std::jthread worker([] { ++shared; });
+  return shared;
+} // ok
+void ConvertedSnapshot()
+{
+  int x = 0;
+  const long &snapshot = x;
+  std::jthread worker([&] { ++x; });
+  long copy = snapshot;
+} // ok
+void SnapshotDuringWrite()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  const long &snapshot = x;
+} // CC010
+void DiscardedLvalue()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  static_cast<void>(x);
+} // ok
+void BindDuringWrite()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  int &ref = x;
+} // ok
+void ReadDuringWrite()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  int copy = x;
+} // CC010
+void AtomicInitializer()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  std::atomic<int> copy{x};
+} // CC010
+void ClosureInitializer()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  auto copy = [x] { return x; };
+} // CC010
+void ClosureAlias()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  auto alias = [&x] { return x; };
+} // ok
+void BindingWrite()
+{
+  Pair p{};
+  auto &[x, y] = p;
+  std::jthread worker([&] { ++p.x; });
+  ++x;
+} // CC010
+void OtherBinding()
+{
+  Pair p{};
+  auto &[x, y] = p;
+  std::jthread worker([&] { ++p.x; });
+  ++y;
+} // ok
+void ParentTls()
+{
+  int &alias = per_thread;
+  std::jthread worker([&] { ++alias; });
+  ++alias;
+} // CC010
+void SingleParameter(int &x)
+{
+  std::jthread worker([&] { ++x; });
+  ++x;
+} // CC010
+void AliasedParameters(int &p, int &q)
+{
+  std::jthread worker([&] { ++p; });
+  ++q;
+} // partial:unresolved data identity
+void JoinedParameters(int &p, int &q)
+{
+  std::jthread worker([&] { ++p; });
+  worker.join();
+  ++q;
+} // ok
+void GlobalAlias(int &p)
+{
+  std::jthread worker([] { ++shared; });
+  ++p;
+} // partial:unresolved data identity
+struct Counter
+{
+  int count;
+  void PossibleSelf(Counter &other)
+  {
+    std::jthread worker([this] { ++count; });
+    ++other.count;
+  } // partial:unresolved data identity
+};
+struct IncrementAtExit
+{
+  ~IncrementAtExit()
+  {
+    ++shared;
+  }
+};
+void UnknownDestructor()
+{
+  std::jthread worker([] { ++shared; });
+  IncrementAtExit bump;
+} // partial:unmodeled thread destructor
+void InitializeOnce()
+{
+  static int once = ++shared;
+}
+void StaticInitialization()
+{
+  std::thread a(InitializeOnce);
+  std::thread b(InitializeOnce);
+  a.join();
+  b.join();
+} // partial:dynamic static initialization
+void StaticWrites()
+{
+  auto increment = []
+  {
+    static int count = 0;
+    ++count;
+  };
+  std::thread a(increment);
+  std::thread b(increment);
+  a.join();
+  b.join();
+} // CC010
