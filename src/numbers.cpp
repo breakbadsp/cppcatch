@@ -9,8 +9,10 @@ namespace
 {
 constexpr int kDepth = 32;
 constexpr size_t kCandidates = 256;
+constexpr int kEdgeValues = 70;
 constexpr size_t kThresholds = 4096;
 constexpr int kAttempts = 20000;
+constexpr size_t kGroupLimit = 256;
 // Arithmetic in a wider type is not followed.
 constexpr int kExact = 64;
 bool IsExact(int p_type)
@@ -89,7 +91,8 @@ std::optional<Wide> Apply(Operation p_op, Wide p_left, Wide p_right)
       return std::nullopt;
     }
     const int bits = static_cast<int>(p_right);
-    return p_op == Operation::ShiftRight ? p_left >> bits : p_left * Power(bits);
+    return p_op == Operation::ShiftRight ? std::optional(p_left >> bits)
+                                         : Apply(Operation::Multiply, p_left, Power(bits));
   }
   if (p_op == Operation::And)
   {
@@ -386,6 +389,10 @@ int Numbers::Fresh(const Interval &p_domain)
 {
   return Insert({.domain_ = p_domain});
 }
+int Numbers::Parameter()
+{
+  return Insert({.parameter_ = true});
+}
 int Numbers::Constant(Wide p_value)
 {
   auto &key = constants_[p_value];
@@ -399,6 +406,12 @@ int Numbers::Length(const Interval &p_domain)
 int Numbers::Derive(std::vector<int> p_sources)
 {
   return Insert({.operation_ = Operation::Derived, .sources_ = std::move(p_sources)});
+}
+int Numbers::Unsupported(std::vector<int> p_sources)
+{
+  const auto key = Derive(std::move(p_sources));
+  nodes_[key].unsupported_ = true;
+  return key;
 }
 void Numbers::Describe(int p_length, std::int64_t p_index, int p_character)
 {
@@ -418,6 +431,16 @@ int Numbers::Match(int p_length, const std::string &p_literal)
   auto &key = matches_[{p_length, p_literal}];
   if (!key)
   {
+    if (!nodes_[p_length].length_)
+    {
+      // A slice has a computed size. Its characters need not be the original prefix.
+      const auto equal =
+          Compute(Operation::Equal, p_length, static_cast<Wide>(p_literal.size()), 1);
+      const auto same =
+          p_literal.empty() ? equal : Combine(Operation::And, equal, Fresh({0, 1}), 1);
+      key = Compute(Operation::Not, same, 0, 1);
+      return key;
+    }
     key = Fresh(TypeRange(-32));
     nodes_[key].literals_.emplace_back(p_literal, p_length);
     nodes_[p_length].literals_.emplace_back(p_literal, key);
@@ -444,7 +467,7 @@ int Numbers::Unfollowed(Operation p_operation, int p_left, Wide p_constant, int 
   auto &key = results_[{p_operation, p_left, p_constant, p_type, p_right}];
   if (!key)
   {
-    key = Derive({p_left, p_right});
+    key = Unsupported({p_left, p_right});
     SetType(key, p_type);
   }
   return key;
@@ -458,6 +481,17 @@ int Numbers::Compute(Operation p_operation, int p_source, Wide p_constant, int p
     if (const auto result = Calculate(p_operation, domain.low_, p_constant, p_type))
     {
       return Constant(*result);
+    }
+  }
+  if (p_type < -kExact && Inside(domain, TypeRange(-kExact)) &&
+      (p_operation == Operation::Add || p_operation == Operation::Subtract ||
+       p_operation == Operation::SubtractFrom || p_operation == Operation::Multiply))
+  {
+    // An operation widened before it was evaluated can still fit in the exact type.
+    if (const auto range = Forward(p_operation, domain, p_constant);
+        range && Inside(*range, TypeRange(-kExact)))
+    {
+      p_type = -kExact;
     }
   }
   if (!IsExact(p_type))
@@ -563,12 +597,12 @@ Interval Decisions::SpanAt(int p_number, int p_depth, bool p_text) const
   if (node.source_ && !node.other_)
   {
     const auto source = SpanAt(node.source_, p_depth + 1, p_text);
-    if (node.operation_ == Operation::Equal && Excludes(node.source_, node.constant_))
+    if (node.operation_ == Operation::Equal && ExcludedValue(node.source_, node.constant_))
     {
       return {0, 0};
     }
     if ((node.operation_ == Operation::Truth || node.operation_ == Operation::Not) &&
-        Excludes(node.source_, 0))
+        ExcludedValue(node.source_, 0))
     {
       // A range cannot leave out zero in the middle.
       const bool truth = node.operation_ == Operation::Truth;
@@ -685,11 +719,16 @@ void Decisions::RelateText(int p_number, int p_depth, Interval &p_range,
 }
 bool Decisions::Excludes(int p_number, Wide p_value) const
 {
+  return !Contains(SpanAt(p_number, 0, false), p_value) || ExcludedValue(p_number, p_value);
+}
+// SpanAt already visited the source. Starting a new range walk here would double the
+// work at every comparison in a chain of Boolean expressions.
+bool Decisions::ExcludedValue(int p_number, Wide p_value) const
+{
   for (int depth = 0; depth < kDepth; ++depth)
   {
     if (const auto it = excluded_.find(p_number);
-        (it != excluded_.end() && it->second.contains(p_value)) ||
-        !Contains(SpanAt(p_number, 0, false), p_value))
+        it != excluded_.end() && it->second.contains(p_value))
     {
       return true;
     }
@@ -791,6 +830,14 @@ void Decisions::Restrict(int p_number, const Interval &p_range)
     {
       return;
     }
+    if (node.operation_ == Operation::And && node.constant_ < 0 && !range.low_ && !range.high_ &&
+        Inside(numbers_->At(node.source_).domain_, TypeRange(node.type_)))
+    {
+      // Clearing all bits selected by a negative mask also clears the sign bit.
+      wanted = {0, ~node.constant_};
+      p_number = node.source_;
+      continue;
+    }
     const auto source = Span(node.source_);
     const auto forward = Forward(node.operation_, source, node.constant_);
     const auto undone = Undo(node.operation_, range, node.constant_);
@@ -883,6 +930,11 @@ size_t Decisions::Plan::Place(int p_number) const
 }
 std::optional<Wide> Calculate(Operation p_operation, Wide p_left, Wide p_right, int p_type)
 {
+  if (p_operation == Operation::Multiply && p_type == 64)
+  {
+    // Two unsigned operands can produce a product wider than signed Wide.
+    return static_cast<std::uint64_t>(p_left) * static_cast<std::uint64_t>(p_right);
+  }
   const auto result = Apply(p_operation, p_left, p_right);
   const bool wraps = CanWrap(p_operation, p_type) && IsExact(p_type);
   if (!result || (!wraps && !Contains(TypeRange(p_type), *result)))
@@ -962,7 +1014,7 @@ std::vector<Decisions::Solution> Decisions::Solve(int p_number, const std::vecto
   }
   trace(p_number, {p_goals.begin(), p_goals.end()});
   // Checks on a remainder or on some bits hold again a few steps from any value.
-  for (int step = 0; step < 70; ++step)
+  for (int step = 0; step < kEdgeValues; ++step)
   {
     found.insert({Wide{step}, -Wide{step}, domain.low_ + step, domain.high_ - step});
   }
@@ -1115,6 +1167,10 @@ Decisions::SolveText(int p_number, const std::vector<Wide> &p_goals, bool p_all)
 // other. The roots are in order, so the operands of each one come before it.
 bool Decisions::SolveGroup(const std::vector<int> &p_roots) const
 {
+  if (p_roots.size() > kGroupLimit)
+  {
+    return false;
+  }
   struct Member
   {
     Plan plan_;
@@ -1218,22 +1274,6 @@ bool Decisions::Search(bool p_strict) const
   {
     return false;
   }
-  // A wide result exactly follows from its operands, but nobody here can tell how.
-  const auto follows = [&](const auto &p_self, int p_root) -> bool
-  {
-    const auto &node = numbers_->At(p_root);
-    return !IsExact(node.type_) &&
-           std::ranges::any_of(node.sources_,
-                               [&](int p_source)
-                               {
-                                 const auto root = numbers_->At(p_source).root_;
-                                 return p_source && (roots.contains(root) || p_self(p_self, root));
-                               });
-  };
-  if (std::ranges::any_of(roots, [&](int p_root) { return follows(follows, p_root); }))
-  {
-    return false;
-  }
   // Parts of one text have to agree through its length, even when nothing asked for it.
   for (const auto root : std::vector<int>(roots.begin(), roots.end()))
   {
@@ -1259,11 +1299,20 @@ bool Decisions::Search(bool p_strict) const
     return p_root;
   };
   std::vector<int> pending(roots.begin(), roots.end());
+  std::set<int> visited;
   while (!pending.empty())
   {
     const auto root = pending.back();
     pending.pop_back();
+    if (!visited.insert(root).second)
+    {
+      continue;
+    }
     const auto &node = numbers_->At(root);
+    if (node.unsupported_)
+    {
+      return false;
+    }
     const auto first = leader(root);
     for (const auto operand : {node.source_, node.other_})
     {
@@ -1329,13 +1378,53 @@ bool Decisions::Tainted(int p_number) const
 {
   return inputs_.contains(numbers_->At(p_number).root_);
 }
+// A caller may promise a valid raw index. When the function picks an index
+// from a comparison, check the choices made here against the local array.
+bool Decisions::FromComparison(int p_number) const
+{
+  const auto root = numbers_->At(p_number).root_;
+  if (!numbers_->At(root).parameter_ || trusted_.contains(root))
+  {
+    return false;
+  }
+  while (p_number != root)
+  {
+    const auto &node = numbers_->At(p_number);
+    if (node.operation_ == Operation::Equal || node.operation_ == Operation::Less)
+    {
+      return true;
+    }
+    p_number = node.source_;
+  }
+  return false;
+}
 bool Decisions::Unproven(int p_number) const
 {
-  // An operand always has a lower number than its result, so this ends.
-  const auto &root = numbers_->At(numbers_->At(p_number).root_);
-  const auto mixed = [&](int p_part) { return p_part && (Tainted(p_part) || Unproven(p_part)); };
-  return trusted_.contains(numbers_->At(p_number).root_) ||
-         (root.other_ && (mixed(root.source_) || mixed(root.other_))) ||
-         std::ranges::any_of(root.sources_, mixed);
+  const auto origin = numbers_->At(p_number).root_;
+  if (inputs_.contains(origin))
+  {
+    // Solve tries the first and last 70 values. For a larger domain its failure to
+    // find an offending input is not evidence of safety.
+    const auto domain = Span(origin);
+    return domain.high_ - domain.low_ >= 2 * kEdgeValues;
+  }
+  std::vector<int> pending{p_number};
+  std::set<int> visited;
+  while (!pending.empty())
+  {
+    const auto root = numbers_->At(pending.back()).root_;
+    pending.pop_back();
+    if (!root || !visited.insert(root).second)
+    {
+      continue;
+    }
+    const auto &node = numbers_->At(root);
+    if (node.unsupported_ || trusted_.contains(root) || inputs_.contains(root))
+    {
+      return true;
+    }
+    pending.insert(pending.end(), node.sources_.begin(), node.sources_.end());
+  }
+  return false;
 }
 } // namespace cppcatch

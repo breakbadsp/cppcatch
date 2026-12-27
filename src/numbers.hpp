@@ -78,8 +78,12 @@ public:
     // comparison, its literal and the length of the text.
     std::vector<std::pair<std::string, int>> literals_{};
     bool length_{};
+    // A check on an operation whose semantics are unavailable cannot justify a finding.
+    bool unsupported_{};
+    bool parameter_{};
   };
   int Fresh(const Interval &p_domain = {});
+  int Parameter();
   // A known number that does not fit in 64 bits with a sign.
   int Constant(Wide p_value);
   // The number of characters in a text.
@@ -94,6 +98,7 @@ public:
   int Compute(Operation p_operation, int p_source, Wide p_constant, int p_type);
   int Combine(Operation p_operation, int p_left, int p_right, int p_type);
   int Derive(std::vector<int> p_sources);
+  int Unsupported(std::vector<int> p_sources);
   [[nodiscard]] const Node &At(int p_number) const
   {
     return nodes_[p_number];
@@ -144,6 +149,7 @@ public:
   }
   void Trust(int p_number);
   [[nodiscard]] bool Tainted(int p_number) const;
+  [[nodiscard]] bool FromComparison(int p_number) const;
   // Whether it depends on such a number in a way, or after a check, that is not followed.
   [[nodiscard]] bool Unproven(int p_number) const;
 
@@ -173,6 +179,7 @@ private:
   // Whether a part of a text can say anything here. Other paths may have read more.
   [[nodiscard]] bool Matters(int p_number) const;
   [[nodiscard]] bool Permits(int p_number, bool p_zero) const;
+  [[nodiscard]] bool ExcludedValue(int p_number, Wide p_value) const;
   void Restrict(int p_number, const Interval &p_range);
   void Exclude(int p_number, Wide p_value);
   [[nodiscard]] std::vector<Solution> Solve(int p_number, const std::vector<Wide> &p_goals,

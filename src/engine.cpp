@@ -468,7 +468,7 @@ void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vecto
     const int slot = frame.slots_[param.slot_];
     if (i >= p_args.size())
     {
-      p_state.slots_[slot].predicate_ = numbers_.Fresh();
+      p_state.slots_[slot].predicate_ = numbers_.Parameter();
       continue;
     }
     if (param.by_reference_)
@@ -1260,11 +1260,12 @@ void Engine::Reachable(State &p_state, const Value &p_address, int p_number, Wid
   }
   const auto interval = p_state.decisions_.Span(p_number);
   const bool never = interval.low_ >= p_end || interval.high_ < p_first;
-  const bool input = (interval.low_ < p_first || interval.high_ >= p_end) &&
-                     p_state.decisions_.Tainted(p_number) &&
-                     p_state.decisions_.Reaches(p_number, p_first, p_end);
-  if (!never && !input && !Inside(interval, {p_first, p_end - 1}) &&
-      p_state.decisions_.Unproven(p_number) && report_.gaps_.empty())
+  const bool input =
+      (interval.low_ < p_first || interval.high_ >= p_end) &&
+      (p_state.decisions_.Tainted(p_number) || p_state.decisions_.FromComparison(p_number)) &&
+      p_state.decisions_.Reaches(p_number, p_first, p_end);
+  if (!never && !input && !Inside(interval, {p_first, p_end - 1}) && report_.gaps_.empty() &&
+      p_state.decisions_.Unproven(p_number))
   {
     // Nobody can tell whether the number is still wrong here.
     Gap(p_state, kUnproven);
@@ -1488,6 +1489,7 @@ void Engine::View(State &p_state, const Instruction &p_op, int p_source, int p_c
 {
   auto &slots = p_state.slots_;
   int size = 0;
+  auto view = Borrow(slots[p_source]);
   if (p_op.text_ == "empty")
   {
     size = numbers_.Length({0, 0});
@@ -1516,6 +1518,25 @@ void Engine::View(State &p_state, const Instruction &p_op, int p_source, int p_c
     // Skipping more than there is throws or is undefined.
     p_state.decisions_.Decide(numbers_.Combine(Operation::Less, size, skipped, 1), false);
     p_state.stop_ |= p_state.decisions_.Contradictory();
+    if (p_op.bytes_ && !p_state.stop_)
+    {
+      const auto start = p_state.decisions_.Span(skipped);
+      if (start.low_ == start.high_ && start.low_ <= INT32_MAX)
+      {
+        const auto distance = static_cast<std::int64_t>(start.low_) * p_op.bytes_;
+        if (__builtin_add_overflow(view.offset_, distance, &view.offset_))
+        {
+          Abandon(p_state, "pointer offset overflow");
+        }
+      }
+      else
+      {
+        view.shift_ = view.drifts_ ? 0 : skipped;
+        view.step_ = p_op.bytes_;
+        view.drifts_ = true;
+        Gap(p_state, "symbolic offset");
+      }
+    }
     size = numbers_.Combine(Operation::Subtract, size, skipped, kSize);
     if (p_op.extent_)
     {
@@ -1523,8 +1544,8 @@ void Engine::View(State &p_state, const Instruction &p_op, int p_source, int p_c
       size = numbers_.Combine(Operation::Least, size, limit, kSize);
     }
   }
-  slots[p_out] = Borrow(slots[p_source]);
-  slots[p_out].size_ = size;
+  view.size_ = size;
+  slots[p_out] = view;
 }
 // Copies what is known about the bytes, but not the members of a record.
 void Engine::CopyBytes(State &p_state, const Value &p_to, const Value &p_from, std::int64_t p_bytes)
@@ -1611,6 +1632,14 @@ void Engine::Text(State &p_state, const Instruction &p_op, const Value &p_addres
   const auto end = begin + std::int64_t{p_op.length_} * p_op.bytes_;
   text.Characters(begin, p_op.length_, p_op.bytes_);
   text.Zero(end, std::max(end, begin + p_op.number_));
+  if (p_op.bytes_ == 1 && p_op.length_ > 0)
+  {
+    auto &cells = p_state.memory_[p_address.target_].cells_;
+    for (size_t i = 0; i < p_op.text_.size(); ++i)
+    {
+      cells[begin + static_cast<std::int64_t>(i)] = {1, Value{.integer_ = p_op.text_[i]}};
+    }
+  }
 }
 void Engine::Fill(State &p_state, const Instruction &p_op, const Value &p_address)
 {
@@ -2199,9 +2228,22 @@ void Engine::Compound(State &p_state, const Instruction &p_op, int p_source, int
     else if (a.target_ && !a.member_ && !a.owns_)
     {
       auto moved = a;
-      const bool single = !a.drifts_ && !b && p_op.bytes_ > 0;
-      moved.shift_ = single ? Number(p_state, p_right) : 0;
-      moved.step_ = op == "+=" ? p_op.bytes_ : -p_op.bytes_;
+      const auto step = op == "+=" ? p_op.bytes_ : -p_op.bytes_;
+      if (!b && p_op.bytes_ > 0 && !a.drifts_)
+      {
+        moved.shift_ = Number(p_state, p_right);
+        moved.step_ = step;
+      }
+      else if (!b && a.shift_ && std::abs(a.step_) == p_op.bytes_)
+      {
+        const auto operation = a.step_ == step ? Operation::Add : Operation::Subtract;
+        moved.shift_ = numbers_.Combine(operation, a.shift_, Number(p_state, p_right), 0);
+      }
+      else
+      {
+        moved.shift_ = 0;
+        Gap(p_state, "symbolic offset");
+      }
       moved.drifts_ = true;
       slots[p_out] = moved;
     }
@@ -2229,9 +2271,10 @@ void Engine::Arithmetic(State &p_state, const Instruction &p_op, int p_left, int
   // The operands get the common type first.
   const auto first = left ? Calculate(Operation::Cast, *left, 0, type) : left;
   const auto second = right && !shift ? Calculate(Operation::Cast, *right, 0, type) : right;
-  if (left && right)
+  if (operation && left && right)
   {
-    slots[p_out] = Result(operation ? Calculate(*operation, *first, *second, type) : std::nullopt);
+    slots[p_out] =
+        Result(first && second ? Calculate(*operation, *first, *second, type) : std::nullopt);
     return;
   }
   const auto number = [&](int p_slot, bool p_cast)
@@ -2252,9 +2295,9 @@ void Engine::Arithmetic(State &p_state, const Instruction &p_op, int p_left, int
     result = numbers_.Compute(commutes ? *operation : Operation::SubtractFrom,
                               number(p_right, true), *first, type);
   }
-  else if (operation && !left && !right)
+  else if (operation && !right && (!left || first))
   {
-    const auto source = number(p_left, true);
+    const auto source = first ? numbers_.Constant(*first) : number(p_left, true);
     result = numbers_.Combine(*operation, source, number(p_right, !shift), type);
   }
   else
@@ -2267,7 +2310,7 @@ void Engine::Arithmetic(State &p_state, const Instruction &p_op, int p_left, int
         sources.push_back(number(slot, false));
       }
     }
-    result = numbers_.Derive(std::move(sources));
+    result = numbers_.Unsupported(std::move(sources));
   }
   slots[p_out] = Value{.predicate_ = result};
 }
@@ -2723,9 +2766,31 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   }
   case Op::Match:
-    slots[out] = Value{.predicate_ =
-                           numbers_.Match(Size(p_state, source, p_op.kind_, p_op.at_), p_op.text_)};
+  {
+    const auto size = Size(p_state, source, p_op.kind_, p_op.at_);
+    const auto length = p_state.decisions_.Span(size);
+    const auto count = static_cast<Wide>(p_op.text_.size());
+    if (p_op.kind_ == Kind::Borrow && a.target_ && !a.drifts_ && length.low_ == count &&
+        length.high_ == count)
+    {
+      const auto &cells = p_state.memory_[a.target_].cells_;
+      bool known = true;
+      bool same = true;
+      for (size_t i = 0; known && same && i < p_op.text_.size(); ++i)
+      {
+        const auto it = cells.find(a.offset_ + static_cast<std::int64_t>(i));
+        known = it != cells.end() && it->second.first == 1 && it->second.second.integer_;
+        same = known && *it->second.second.integer_ == p_op.text_[i];
+      }
+      if (known)
+      {
+        slots[out] = Value{.integer_ = !same};
+        break;
+      }
+    }
+    slots[out] = Value{.predicate_ = numbers_.Match(size, p_op.text_)};
     break;
+  }
   case Op::Construct:
     Construct(p_state, p_op, a, out);
     break;

@@ -78,9 +78,10 @@ unknown sizes and indices can go unchecked even in a completed function. That
 includes parameters, the length of a `std::string` and results of `getchar`,
 `read`, `fread` and `snprintf` with `%s`. A path that depends on how two unknown
 numbers relate, or an index computed from an input and another unknown number,
-gets no CC009. The function is `partial`. A check on a floating-point number or
-in a type wider than 64 bits is not followed. It also prevents a CC009 and leaves
-the function `partial`.
+gets no CC009. The function is `partial`. Some integer comparisons survive
+conversion to `double`, and some widened operations fit in 64 bits. When a
+finding depends on an unsupported conversion or operation, the path can
+instead end with a `related conditions` gap.
 
 **CC010** reports a possible race with both access locations and the worker
 launch sites. It looks for overlapping accesses to the same scalar or field

@@ -107,7 +107,11 @@ ExprPtr Strip(ExprPtr p_expr, bool p_keep_integer_cast = false)
     {
       if (cast->getCastKind() == CK_PointerToIntegral ||
           (p_keep_integer_cast &&
-           (cast->getCastKind() == CK_IntegralCast || cast->getCastKind() == CK_IntegralToBoolean)))
+           (cast->getCastKind() == CK_IntegralCast || cast->getCastKind() == CK_IntegralToBoolean ||
+            cast->getCastKind() == CK_FloatingToIntegral ||
+            cast->getCastKind() == CK_FloatingToBoolean ||
+            cast->getCastKind() == CK_IntegralToFloating ||
+            cast->getCastKind() == CK_FloatingCast)))
       {
         break;
       }
@@ -1494,6 +1498,10 @@ void Lower::InitializeText(Slot p_array, QualType p_type, const Expr &p_init, So
   text.length_ = length;
   text.bytes_ = width;
   text.number_ = total;
+  if (literal && width == 1 && length)
+  {
+    text.text_ = literal->getBytes().take_front(std::min<unsigned>(length, kListedElements)).str();
+  }
   for (unsigned i = 0; list && !literal && i < list->getNumInits(); ++i)
   {
     const auto value = ExprSlot(list->getInit(i));
@@ -1556,7 +1564,13 @@ void Lower::FitBitField(const Expr &p_target)
 // The characters of a narrow literal before its first terminator.
 std::optional<std::string> Lower::NarrowLiteral(const Expr &p_expr) const
 {
-  const auto *literal = dyn_cast<StringLiteral>(Strip(&p_expr));
+  const auto *source = Strip(&p_expr);
+  if (const auto *view = dyn_cast<CXXConstructExpr>(source);
+      view && Classify(view->getType()) == Kind::Borrow && view->getNumArgs() == 1)
+  {
+    source = Strip(view->getArg(0));
+  }
+  const auto *literal = dyn_cast<StringLiteral>(source);
   if (!literal || literal->getCharByteWidth() != 1)
   {
     return std::nullopt;
@@ -1687,6 +1701,30 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     ExprSlot(rhs);
     Gap(at, "three-way comparison", false);
     return Unknown(at);
+  }
+  // A double represents every 32-bit integer exactly. Keep the integer check when
+  // both the conversion and the constant are lossless.
+  if (p_expr.isComparisonOp() && lhs->getType()->isSpecificBuiltinType(BuiltinType::Double))
+  {
+    const auto *conversion = dyn_cast<CastExpr>(Strip(lhs, true));
+    const auto *literal = dyn_cast<FloatingLiteral>(Strip(rhs, true));
+    if (conversion && conversion->getCastKind() == CK_IntegralToFloating && literal &&
+        literal->getType()->isSpecificBuiltinType(BuiltinType::Double))
+    {
+      const auto *source = conversion->getSubExpr();
+      const auto bound = literal->getValue().convertToDouble();
+      if (std::abs(Domain(source->getType())) <= 32 && Domain(source->getType()) &&
+          bound >= INT_MIN && bound <= INT_MAX && static_cast<int>(bound) == bound)
+      {
+        const auto input = ExprSlot(source);
+        const auto out = Fresh();
+        auto &op = Emit(Op::Test, at, out, input);
+        op.domain_ = Domain(source->getType());
+        op.number_ = static_cast<int>(bound);
+        op.text_ = p_expr.getOpcodeStr().str();
+        return out;
+      }
+    }
   }
   if (const auto value = Literal(lhs); value && p_expr.isComparisonOp())
   {
@@ -1832,6 +1870,15 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
     {
       return Constant(at, *value);
     }
+  }
+  if (const auto *conversion = dyn_cast<CastExpr>(expr);
+      conversion && (conversion->getType()->isFloatingType() ||
+                     conversion->getSubExpr()->getType()->isFloatingType()))
+  {
+    const auto input = ExprSlot(conversion->getSubExpr());
+    const auto out = Fresh();
+    Emit(Op::Compound, at, out, input).text_ = kReal;
+    return out;
   }
   if (const auto *conversion = dyn_cast<CastExpr>(expr);
       conversion && (conversion->getCastKind() == CK_IntegralCast ||
@@ -2866,19 +2913,36 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
     }
     if (owner_type == Kind::String || owner_type == Kind::Borrow)
     {
+      if (owner_type == Kind::Borrow && name == "swap" && first)
+      {
+        Swap(receiver, first, at);
+        return 0;
+      }
+      if (owner_type == Kind::Borrow &&
+          (name == "substr" || name == "remove_prefix" || name == "remove_suffix"))
+      {
+        if (args.empty())
+        {
+          return Use(receiver, at, true);
+        }
+        const auto out = name == "substr" ? Fresh() : receiver;
+        auto &op = Emit(Op::View, at, out, receiver, first);
+        op.kind_ = owner_type;
+        op.text_ = "cut";
+        op.extent_ = second;
+        if (name != "remove_suffix")
+        {
+          const auto *view = cast<ClassTemplateSpecializationDecl>(method->getParent());
+          op.bytes_ = Bytes(view->getTemplateArgs()[0].getAsType());
+        }
+        return out;
+      }
       if (name == "data" || name == "c_str" || kind == Kind::Borrow)
       {
         const auto out = Fresh();
         auto &op = Emit(Op::View, at, out, receiver);
         op.kind_ = owner_type;
         op.text_ = kind == Kind::Borrow && owner_type == Kind::String ? "whole" : "part";
-        if (name == "substr" && owner_type == Kind::Borrow && !args.empty())
-        {
-          op.text_ = "cut";
-          op.b_ = first;
-          op.extent_ =
-              p_call.getNumArgs() > 1 && !isa<CXXDefaultArgExpr>(p_call.getArg(1)) ? second : 0;
-        }
         return out;
       }
       if (owner_type == Kind::Borrow && method && !method->isConst())
@@ -2886,7 +2950,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
         // It keeps looking at the same text, but not at the same part.
         auto &op = Emit(Op::View, at, receiver, receiver, first);
         op.kind_ = owner_type;
-        op.text_ = name == "remove_prefix" || name == "remove_suffix" ? "cut" : "part";
+        op.text_ = "part";
       }
       if (name == "front" || name == "back" || name == "at")
       {

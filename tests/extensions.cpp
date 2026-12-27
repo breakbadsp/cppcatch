@@ -2224,3 +2224,214 @@ int RealCheckAfter(const char *p_text)
   const double real = index;
   return real >= 0 && real < 4 ? value : 0;
 } // CC009
+int ViewPrefixPastEnd()
+{
+  char text[] = "abc";
+  std::string_view view(text);
+  view.remove_prefix(2);
+  return view.data()[2];
+} // CC009
+int ViewSuffixKeepsStart()
+{
+  char text[] = "abc";
+  std::string_view view(text);
+  view.remove_suffix(2);
+  return view.data()[2];
+} // ok
+int SlicePastEnd()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  return view.substr(1).data()[3];
+} // CC009
+int SliceBeforeStart()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  return view.substr(1).data()[-1];
+} // ok
+int SliceTextLength()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  int data[2] = {};
+  return data[std::strlen(view.substr(1).data())];
+} // CC009
+int SliceTextLengthSafe()
+{
+  char text[] = "abc";
+  const std::string_view view(text);
+  int data[2] = {};
+  return data[std::strlen(view.substr(2).data())];
+} // ok
+int SwappedView()
+{
+  char first[] = "abc", second[] = "x";
+  std::string_view left(first), right(second);
+  left.swap(right);
+  return left.data()[2];
+} // CC009
+int SwappedViewSafe()
+{
+  char first[] = "abc", second[] = "x";
+  std::string_view left(first), right(second);
+  left.swap(right);
+  return right.data()[2];
+} // ok
+int SliceMatches()
+{
+  char text[] = "abc";
+  const auto view = std::string_view(text).substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "bc" ? *value : 0;
+} // CC001
+int SliceDiffers()
+{
+  char text[] = "abc";
+  const auto view = std::string_view(text).substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "ab" ? *value : 0;
+} // ok
+int SliceMatchesSize(std::string_view p_text)
+{
+  const auto view = p_text.substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "bc" && view.size() == 2 ? *value : 0;
+} // CC001
+int SliceExcludesSize(std::string_view p_text)
+{
+  const auto view = p_text.substr(1);
+  int *value = new int(1);
+  delete value;
+  return view == "bc" && view.size() > 2 ? *value : 0;
+} // partial:related conditions
+int TwoOffsets(const char *p_text)
+{
+  int data[4] = {};
+  const int n = std::atoi(p_text);
+  return n >= 0 && n <= 2 ? *(data + n + n) : 0;
+} // CC009
+int TwoOffsetsSafe(const char *p_text)
+{
+  int data[4] = {};
+  const int n = std::atoi(p_text);
+  return n >= 0 && n <= 2 ? *(data + n - n) : 0;
+} // ok
+int RealGuard(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<double>(p_n) < 6.0 ? *value : 0;
+} // CC001
+int RealGuardSafe(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<double>(p_n) < 4.0 ? *value : 0;
+} // ok
+int RoundedGuard(unsigned p_n)
+{
+  int *value = new int(1);
+  delete value;
+  const auto rounded = static_cast<unsigned>(static_cast<float>(p_n));
+  return p_n > 16777216 && rounded == 16777216 ? *value : 0;
+} // partial:related conditions
+int RoundedGuardSafe(unsigned p_n)
+{
+  int *value = new int(1);
+  delete value;
+  const auto rounded = static_cast<unsigned>(static_cast<float>(p_n));
+  return p_n > 16777216 && rounded == 1 ? *value : 0;
+} // partial:related conditions
+int WideGuard(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<__int128>(p_n) * 2 < 12 ? *value : 0;
+} // CC001
+int WideGuardSafe(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && static_cast<__int128>(p_n) * 2 < 8 ? *value : 0;
+} // ok
+int LargeProduct()
+{
+  const auto largest = static_cast<std::uint64_t>(-1);
+  int data[1] = {};
+  return data[largest * largest];
+} // CC009
+int LargeProductSafe()
+{
+  const auto largest = static_cast<std::uint64_t>(-1);
+  int data[2] = {};
+  return data[largest * largest];
+} // ok
+int DivisorGuard(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && 5 / p_n > 0 ? *value : 0;
+} // CC001
+int DivisorGuardSafe(int p_n)
+{
+  int *value = new int(1);
+  delete value;
+  return p_n > 4 && 5 / p_n > 1 ? *value : 0;
+} // partial:related conditions
+int SparseInput(const char *p_text)
+{
+  const int n = std::atoi(p_text);
+  int data[4] = {};
+  return n % 101 == 44 && n % 103 == 32 ? data[n] : 0;
+} // partial:related conditions
+int SparseInputSafe(const char *p_text)
+{
+  const int n = std::atoi(p_text);
+  int data[4] = {};
+  return n % 101 == 44 && n % 103 == 32 ? data[n & 3] : 0;
+} // ok
+int SharedSums(unsigned p_x, unsigned p_y)
+{
+  int *value = new int(1);
+  delete value;
+  for (int i = 0; i < 38; ++i)
+  {
+    p_x += p_y;
+    p_y += p_x;
+  }
+  return p_x == 0 ? *value : 0;
+} // CC001
+int SharedSumsSafe(unsigned p_x, unsigned p_y)
+{
+  int *value = new int(1);
+  for (int i = 0; i < 38; ++i)
+  {
+    p_x += p_y;
+    p_y += p_x;
+  }
+  const int result = p_x == 0 ? *value : 0;
+  delete value;
+  return result;
+} // ok
+int RepeatedComparison(int p_x)
+{
+  for (int i = 0; i < 40; ++i)
+  {
+    p_x = (p_x == 2) + 1;
+  }
+  int data[2] = {};
+  return data[p_x];
+} // CC009
+int RepeatedComparisonSafe(int p_x)
+{
+  for (int i = 0; i < 40; ++i)
+  {
+    p_x = (p_x == 2) + 1;
+  }
+  int data[3] = {};
+  return data[p_x];
+} // ok
