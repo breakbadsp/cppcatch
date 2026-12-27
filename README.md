@@ -39,7 +39,9 @@ The [Phase 1 design](docs/phase-1-design.md) describes CC001 through CC008.
 The memory pass also handles ordinary integral and enum `switch` dispatch,
 fallthrough and cleanup. Its per-function results appear in `functions`.
 Partial analysis can produce findings, but uncertain ownership suppresses leak
-reports. Skipped functions have no memory verdict.
+reports. A switch covering all named enumerators can still receive an unnamed
+value. If only that possibility leads to a leak, CppCatch records an
+`unnamed enum value` gap. Skipped functions have no memory verdict.
 
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,
@@ -56,8 +58,10 @@ visible function workers, local aliases, explicit joins, scoped jthread joins,
 
 Inspect `race_coverage` separately. A recognized launch gets `checked` or
 `unsupported` and a reason. An absent entry means no launch was recognized.
-Unknown synchronization, mixed atomics and ordinary accesses, detached workers
-and conditional worker bodies can prevent a verdict. Race analysis does not
+Unresolved aliases between reference parameters, unmodeled destructors,
+dynamic local static initialization, unknown synchronization, mixed atomics
+and ordinary accesses, detached workers and conditional worker bodies can
+prevent a verdict. Race analysis does not
 cover general happens-before relationships, thread pools or cross-file calls.
 
 Both passes are bounded. A clean run can miss bugs, and infeasible paths can
