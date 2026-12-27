@@ -2838,3 +2838,63 @@ void WriteElementThroughHelper()
   std::vector<int> values{1};
   SetReading(values[0]);
 } // skipped:indirect mutable argument
+int PrefixReference()
+{
+  std::vector<int> values{1};
+  int &first = ++values.front();
+  values.push_back(3);
+  return first;
+} // CC001
+int CompoundReference()
+{
+  std::vector<int> values{1};
+  int &first = (values[0] += 2);
+  values.push_back(3);
+  return first;
+} // CC001
+int AssignmentReference()
+{
+  std::vector<int> values{1};
+  int &first = (values.back() = 2);
+  values.push_back(3);
+  return first;
+} // CC001
+int AddressOfContainer()
+{
+  std::vector<int> values{1};
+  auto *container = &values;
+  values.push_back(2);
+  return container->size();
+} // skipped:address of vector object
+int SequencedVectorElements()
+{
+  int x = 1;
+  std::vector<int> values{x, ++x};
+  return values[values[0]];
+} // ok
+int LargeZeroFill()
+{
+  std::vector<int> values(65);
+  auto *first = values.data();
+  if (values.back())
+  {
+    values.reserve(66);
+  }
+  return *first;
+} // ok
+int LargeZeroFillGrowth()
+{
+  std::vector<int> values(1);
+  values.resize(100);
+  auto *first = values.data();
+  if (!values.back())
+  {
+    values.reserve(101);
+  }
+  return *first;
+} // CC001
+int LargeNonzeroFill()
+{
+  std::vector<int> values(100, 7);
+  return values.back();
+} // skipped:large vector fill

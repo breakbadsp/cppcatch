@@ -68,6 +68,50 @@ def check_cli(directory):
     assert json.loads(invalid.stdout)["parse_error"] and "error:" in invalid.stderr
 
 
+def check_vector_reference(directory):
+    # The use is in the shared helper. The acquisition note must identify
+    # the one caller whose argument becomes stale.
+    source = directory / "vector_reference.cpp"
+    source.write_text("""#include <vector>
+int ReadAfterAppend(std::vector<int> &p_values, const int &p_element)
+{
+  p_values.push_back(2);
+  return p_element;
+}
+int StaleReferenceParameter()
+{
+  std::vector<int> values{1};
+  return ReadAfterAppend(values, values.front());
+}
+int StableReferenceParameter()
+{
+  std::vector<int> values{1};
+  values.reserve(2);
+  return ReadAfterAppend(values, values.front());
+}
+int TemporaryReferenceParameter()
+{
+  std::vector<int> values{1};
+  return ReadAfterAppend(values, values.front() + 1);
+}
+int LocalReferenceParameter()
+{
+  std::vector<int> values{1};
+  int local = 2;
+  return ReadAfterAppend(values, local);
+}
+""")
+    report = json.loads(run("--json", source, "--", "-std=c++20", expected=1).stdout)
+    bug, = report["findings"]
+    assert (bug["rule"], line(bug)) == ("CC001", 5), bug
+    assert [(line(n), n["message"]) for n in bug["notes"]] == [
+        (9, "vector storage acquired here"), (4, "vector storage reallocated")], bug
+    assert {f["name"]: f["status"] for f in report["functions"]} == {
+        "ReadAfterAppend": "skipped", "StaleReferenceParameter": "complete",
+        "StableReferenceParameter": "complete", "TemporaryReferenceParameter": "complete",
+        "LocalReferenceParameter": "complete"}, report
+
+
 def check_return_trace(directory):
     source = directory / "returned.cpp"
     source.write_text("""int *Dispose(int *p)
@@ -459,6 +503,7 @@ check_suite(fixtures)
 check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
     check_cli(Path(temp))
+    check_vector_reference(Path(temp))
     check_return_trace(Path(temp))
     check_retained_slot(Path(temp))
     check_reference_gaps(Path(temp))

@@ -33,8 +33,6 @@ cl::opt<bool> trace("trace", cl::desc("Print path events to stderr"), cl::cat(ca
 cl::opt<bool> dump("dump-ir", cl::desc("Print lowered instructions to stderr"), cl::cat(category));
 cl::opt<bool> headers("headers", cl::desc("Analyze definitions in project headers"),
                       cl::cat(category));
-// Longer initializers keep their elements unknown, which bounds the generated code.
-constexpr unsigned kListedElements = 64;
 using ExprPtr = const Expr *;
 using StmtPtr = const Stmt *;
 Kind Classify(QualType p_type)
@@ -316,10 +314,10 @@ private:
   Slot ExprSlot(ExprPtr p_expr, bool p_bind = false, bool p_write = false);
   Slot PointerSlot(ExprPtr p_expr);
   void Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoType *p_prototype,
-                unsigned p_index);
+                unsigned p_index, bool p_visible = false);
   Slot LowerCall(const CallExpr &p_call, bool p_bind, bool p_write);
   Slot Construct(const CXXConstructExpr &p_ctor);
-  Slot Binary(const BinaryOperator &p_expr);
+  Slot Binary(const BinaryOperator &p_expr, bool p_bind);
   void FitBitField(const Expr &p_target);
   [[nodiscard]] std::optional<std::string> NarrowLiteral(const Expr &p_expr) const;
   std::optional<Slot> Match(const Expr &p_left, Slot p_first, const Expr &p_right, Slot p_second,
@@ -957,7 +955,7 @@ Slot Lower::Invoke(const CXXOperatorCallExpr &p_call, bool p_bind)
   {
     const auto *arg = p_call.getArg(i);
     effects += arg->HasSideEffects(*context_);
-    Argument(args, arg, prototype, i - 1);
+    Argument(args, arg, prototype, i - 1, true);
   }
   if (effects > 1)
   {
@@ -1002,7 +1000,10 @@ void Lower::Vector(Slot p_slot, const VarDecl &p_decl)
     {
       for (const auto *item : values->inits())
       {
-        initial.push_back(ExprSlot(item));
+        const auto value = ExprSlot(item);
+        const auto snapshot = Fresh();
+        Emit(Op::Copy, item->getExprLoc(), snapshot, value);
+        initial.push_back(snapshot);
       }
       count = Constant(at, values->getNumInits());
     }
@@ -1691,7 +1692,7 @@ bool VectorElement(ExprPtr p_expr)
          method->getParent()->isInStdNamespace() && method->getParent()->getIdentifier() &&
          method->getParent()->getName() == "vector";
 }
-Slot Lower::Binary(const BinaryOperator &p_expr)
+Slot Lower::Binary(const BinaryOperator &p_expr, bool p_bind)
 {
   const auto at = p_expr.getOperatorLoc();
   const auto *lhs = p_expr.getLHS();
@@ -1747,7 +1748,7 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
         Emit(Op::Store, at, 0, address, left).bytes_ = Bytes(lhs->getType());
       }
     }
-    return left;
+    return indirect && p_bind ? address : left;
   }
   if (opcode == BO_Assign)
   {
@@ -1791,7 +1792,7 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
       auto &op = Emit(Op::Store, at, 0, left, right);
       op.kind_ = Classify(lhs->getType());
       op.bytes_ = Bytes(lhs->getType());
-      return right;
+      return p_bind ? left : right;
     }
     return left;
   }
@@ -2174,6 +2175,11 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
     const auto opcode = unary->getOpcode();
     if (opcode == UO_AddrOf)
     {
+      if (Classify(unary->getSubExpr()->getType()) == Kind::Vector)
+      {
+        Gap(at, "address of vector object");
+        return Unknown(at);
+      }
       const auto slot = ExprSlot(unary->getSubExpr(), true);
       if (global_.contains(slot))
       {
@@ -2279,13 +2285,13 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
           Emit(Op::Store, at, 0, address, value).bytes_ = Bytes(unary->getType());
         }
       }
-      return result;
+      return address && unary->isPrefix() && (p_bind || p_write) ? address : result;
     }
     return value;
   }
   if (const auto *op = dyn_cast<BinaryOperator>(expr))
   {
-    return Binary(*op);
+    return Binary(*op, p_bind || p_write);
   }
   if (const auto *index = dyn_cast<ArraySubscriptExpr>(expr))
   {
@@ -2676,12 +2682,36 @@ Slot Lower::PointerSlot(ExprPtr p_expr)
   }
   return ExprSlot(p_expr);
 }
+bool ConstScalarReference(QualType p_type)
+{
+  return !p_type.isNull() && p_type->isReferenceType() &&
+         p_type.getNonReferenceType().isConstQualified() &&
+         p_type.getNonReferenceType()->isArithmeticType();
+}
 void Lower::Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoType *p_prototype,
-                     unsigned p_index)
+                     unsigned p_index, bool p_visible)
 {
   const auto type = p_prototype && p_index < p_prototype->getNumParams()
                         ? p_prototype->getParamType(p_index)
                         : QualType{};
+  if (p_visible && ConstScalarReference(type))
+  {
+    // The callee can invalidate a referenced element before its first read.
+    // Only a materialized value gets separate temporary storage.
+    if (Strip(p_arg, true)->isGLValue())
+    {
+      p_args.slots_.push_back(ExprSlot(p_arg, true));
+    }
+    else
+    {
+      const auto at = p_arg->getExprLoc();
+      const auto value = ExprSlot(p_arg);
+      const auto address = Local(at, Family::Stack, true, Bytes(type.getNonReferenceType()));
+      Emit(Op::Bind, at, 0, address, value);
+      p_args.slots_.push_back(address);
+    }
+    return;
+  }
   const bool writable =
       !type.isNull() && type->isReferenceType() && !type.getNonReferenceType().isConstQualified();
   if (writable && type.getNonReferenceType()->isPointerType())
@@ -2769,7 +2799,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind, bool p_write)
       args.push_back(ExprSlot(arg));
       continue;
     }
-    Argument(arguments, arg, prototype, i - offset);
+    Argument(arguments, arg, prototype, i - offset, visible);
   }
   const auto first = args.empty() ? 0 : args.front();
   const auto second = args.size() > 1 ? args[1] : 0;
@@ -3653,6 +3683,10 @@ void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
     const auto slot = Fresh();
     slots_[param] = slot;
     fn_->parameters_.push_back({slot, kind, type->isReferenceType()});
+    if (ConstScalarReference(type))
+    {
+      references_.insert(slot);
+    }
     if (type->isReferenceType() && type.getNonReferenceType()->isRecordType() &&
         kind == Kind::Plain)
     {

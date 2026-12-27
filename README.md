@@ -73,10 +73,14 @@ the target preserves the pointer value when copying it. C++ leaves that
 For local `std::vector` objects with arithmetic elements and the default
 allocator, CppCatch follows pointers and references through direct helper
 calls. Reallocation, clearing the vector and scope exit invalidate old
-elements. The model uses libstdc++ growth rules for `push_back`, `resize`
+elements. A visible helper reads a const scalar reference at the point of use,
+so a reallocation inside the helper can invalidate its argument. The model
+uses libstdc++ growth rules for `push_back`, `resize`
 and `reserve`. Appending within capacity preserves existing elements.
 Only live elements count toward the bounds. Packed booleans, nonzero
-shrinks, unknown indices, copies and moves can prevent a verdict.
+shrinks, unknown indices, copies, moves, taking the vector object's address,
+indirect mutable arguments and nonzero fills over 64 elements can prevent
+a verdict.
 
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,

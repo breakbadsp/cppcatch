@@ -7,6 +7,8 @@
 namespace cppcatch
 {
 using Slot = int;
+// Bound per-element initialization in both lowering and execution.
+inline constexpr unsigned kListedElements = 64;
 struct Location
 {
   std::string file_;

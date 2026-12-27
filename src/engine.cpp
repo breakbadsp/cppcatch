@@ -2403,13 +2403,20 @@ void Engine::Vector(State &p_state, const Instruction &p_op, int p_source, int p
   if (next > size)
   {
     live.lengths_.clear();
-    // Keep a bounded prefix even for a very large fill or resize.
     const auto &frame = p_state.frames_.back();
-    for (auto i = size; i < next && i - size < 64; ++i)
+    const auto &args = p_op.args_;
+    if (args.empty() || (args.size() == 1 && slots[frame.slots_[args.front()]].integer_ == 0))
     {
-      const auto &args = p_op.args_;
-      const auto value =
-          args.empty() ? Value{.integer_ = 0} : slots[frame.slots_[args[args.size() == 1 ? 0 : i]]];
+      live.text_.Zero(size * width, next * width);
+      return;
+    }
+    if (next - size > kListedElements)
+    {
+      return Abandon(p_state, "large vector fill");
+    }
+    for (auto i = size; i < next; ++i)
+    {
+      const auto &value = slots[frame.slots_[args[args.size() == 1 ? 0 : i]]];
       live.cells_[i * width] = {width, value};
     }
   }
