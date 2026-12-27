@@ -1027,3 +1027,50 @@ void CallbackAlias(void (*p_callback)(int *&))
   delete value;
   *old = 4;
 } // partial:opaque call+CC001
+
+// Lambdas must update the caller's pointer through an address or a conditional lvalue.
+void LambdaReplace()
+{
+  auto *value = ReleasedEntry();
+  auto **address = &value;
+  auto reset = [](int *&p_slot) { p_slot = new int(2); };
+  reset(*address);
+  delete value;
+} // ok
+void LambdaKeepAlias()
+{
+  auto *value = ReleasedEntry();
+  auto **address = &value;
+  const auto old = value;
+  auto reset = [](int *&p_slot) { p_slot = new int(2); };
+  reset(*address);
+  delete value;
+  *old = 3;
+} // CC001
+void LambdaSelected(bool p_first)
+{
+  auto *a = ReleasedEntry();
+  auto *b = ReleasedEntry();
+  auto reset = [](int *&p_slot) { p_slot = new int(2); };
+  reset(p_first ? a : b);
+  delete (p_first ? a : b);
+} // ok
+void LambdaOther(bool p_first)
+{
+  auto *a = ReleasedEntry();
+  auto *b = ReleasedEntry();
+  auto reset = [](int *&p_slot) { p_slot = new int(2); };
+  reset(p_first ? a : b);
+  delete (p_first ? a : b);
+  *(p_first ? b : a) = 1;
+} // CC001
+
+// An unknown raw pointer slot must not hide an independent second release.
+void UnknownPointerSlot(int **p_address)
+{
+  int *&slot = *p_address;
+  auto *value = new int(1);
+  delete value;
+  slot = nullptr;
+  delete value;
+} // partial:indirect load+CC003

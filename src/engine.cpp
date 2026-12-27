@@ -133,6 +133,7 @@ private:
   void Drop(State &p_state, int p_slot, const Location &p_at);
   void SetOwner(State &p_state, int p_slot, Value p_value, const Instruction &p_op);
   void Escape(State &p_state, Value p_value, bool p_opaque);
+  void InvalidateExposed(State &p_state);
   void EscapeFields(State &p_state);
   void Branch(State &p_state, const Instruction &p_op, int p_source);
 };
@@ -454,6 +455,14 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
     }
   }
 }
+void Engine::InvalidateExposed(State &p_state)
+{
+  for (const auto slot : p_state.exposed_)
+  {
+    Escape(p_state, p_state.slots_[slot], true);
+    p_state.slots_[slot] = Value{.predicate_ = p_state.next_predicate_++};
+  }
+}
 void Engine::EscapeFields(State &p_state)
 {
   // Resolve reachability at exit, after helper writes and local cleanups. Each
@@ -647,9 +656,21 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     }
     else
     {
-      slots[out] = {};
       Gap("indirect load");
-      if (p_op.op_ == Op::IndirectOwner)
+      if (p_op.op_ == Op::Load)
+      {
+        slots[out] = {};
+      }
+      else if (p_op.kind_ == Kind::Raw)
+      {
+        // A previous loop iteration may have resolved this reference to a real slot.
+        // Use its original scratch slot for the unknown binding, leaving unrelated locals intact.
+        InvalidateExposed(p_state);
+        const auto scratch = frame.base_ + p_op.out_ - 1;
+        frame.slots_[p_op.out_] = scratch;
+        slots[scratch] = Value{.predicate_ = p_state.next_predicate_++};
+      }
+      else
       {
         report_.skipped_ = true;
       }
@@ -1076,11 +1097,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
         p_state.exposed_.insert(frame.slots_[arg]);
       }
     }
-    for (const auto slot : p_state.exposed_)
-    {
-      Escape(p_state, slots[slot], true);
-      slots[slot] = Value{.predicate_ = p_state.next_predicate_++};
-    }
+    InvalidateExposed(p_state);
     for (auto arg : p_op.args_)
     {
       Escape(p_state, slots[frame.slots_[arg]], true);

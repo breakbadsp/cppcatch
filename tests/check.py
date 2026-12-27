@@ -113,6 +113,79 @@ void Caller()
     assert [(line(f), f["rule"]) for f in report["findings"]] == [(12, "CC003")], report
 
 
+def check_reference_gaps(directory):
+    source = directory / "references.cpp"
+    source.write_text("""void Refresh(int *&);
+void Tick();
+struct Replace { explicit Replace(int *&); };
+void Unknown(int **pp) {
+  auto *q = new int(1);
+  delete q;
+  Refresh(*pp);
+  delete q;
+}
+void Construct() {
+  auto *v = new int(1);
+  delete v;
+  Replace r(v);
+  delete v;
+}
+void Temporary() {
+  auto *v = new int(1);
+  int *alias = v;
+  delete v;
+  (void)Replace{v};
+  delete v;
+  delete alias;
+}
+void Retain() {
+  int *v = nullptr;
+  Replace r(v);
+  v = new int(1);
+  delete v;
+  Tick();
+  delete v;
+}
+void Set(int *&x) { x = nullptr; }
+void Visible(int **pp) {
+  auto *q = new int(1);
+  delete q;
+  Set(*pp);
+  delete q;
+}
+int *exposed;
+void Uncertain(int **pp) {
+  exposed = new int(1);
+  delete exposed;
+  Set(*pp);
+  delete exposed;
+}
+void Loop(int **unknown) {
+  auto *v = new int(1);
+  auto **p = &v;
+  delete v;
+  for (int i = 0; i < 2; ++i) {
+    int *&slot = *p;
+    p = unknown;
+  }
+  delete v;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    statuses = {f["name"]: (f["status"], f["reasons"]) for f in report["functions"]}
+    opaque = ("partial", ["opaque call"])
+    indirect = ("partial", ["indirect load"])
+    assert statuses == {
+        "Unknown": ("partial", ["indirect load", "opaque call"]),
+        "Construct": opaque, "Temporary": opaque, "Retain": opaque,
+        "Set": ("complete", []), "Visible": indirect, "Uncertain": indirect, "Loop": indirect,
+    }, report
+    # The temporary can replace v, but cannot replace its separately copied alias.
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [
+        (8, "CC003"), (22, "CC003"), (37, "CC003"), (54, "CC003")], report
+
+
 def check_cleanup(directory):
     source = directory / "order.cpp"
     source.write_text("""#include <cstdio>
@@ -148,4 +221,5 @@ with tempfile.TemporaryDirectory() as temp:
     check_cli(Path(temp))
     check_return_trace(Path(temp))
     check_retained_slot(Path(temp))
+    check_reference_gaps(Path(temp))
     check_cleanup(Path(temp))
