@@ -7,11 +7,23 @@ import json
 import sys
 import unittest
 
-from corpora import Case, fixtures
+from corpora import Case, fixtures, juliet_target
 from run import compare, measure, summary
 
 
 class Benchmark(unittest.TestCase):
+    def test_juliet_variants(self):
+        for wide in (False, True):
+            self.assertEqual(juliet_target("CWE415_Double_Free_01.cpp", wide), "CC003")
+            for variant in ("31", "32", "34", "42"):
+                self.assertEqual(juliet_target(f"CWE415_Double_Free_{variant}.cpp", wide),
+                                 "CC003" if wide else None)
+            self.assertEqual(juliet_target("CWE122_Overflow_01.cpp", wide),
+                             "CC009" if wide else None)
+            for name in ("CWE122_Overflow_42.cpp", "CWE415_Sample_01.c", "CWE401_Sample_43.cpp",
+                         "CWE999_Unknown_01.cpp"):
+                self.assertIsNone(juliet_target(name, wide))
+
     def setUp(self):
         self.case = Case("sample", "test.cpp", Path(__file__), labels=(
             (1, 4, "CC003", "bad"), (5, 8, "ok", "good"), (9, 12, "partial:opaque call", "gap")))

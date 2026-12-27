@@ -43,6 +43,12 @@ reports. A switch covering all named enumerators can still receive an unnamed
 value. If only that possibility leads to a leak, CppCatch records an
 `unnamed enum value` gap. Skipped functions have no memory verdict.
 
+For a raw pointer returned after a proven release, CppCatch reports CC002
+at the return and follows the allocation into a visible caller. A later
+access can yield CC001 and a second release can yield CC003. This assumes
+the target preserves the pointer value when copying it. C++ leaves that
+[copy implementation-defined](https://eel.is/c++draft/basic.compound).
+
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,
 including selected `memcpy`, `memmove` and `memset` calls. Forming a one-past

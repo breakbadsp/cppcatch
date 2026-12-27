@@ -9,6 +9,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 JULIET_SHA256 = "ada9d7e1c323d283446df3f55bdee0d00bda1fed786785fe98764d58688f38eb"
 CWE = {"401": "CC006", "415": "CC003", "416": "CC001", "590": "CC004", "762": "CC005"}
+BOUNDS_CWE = {"121", "122", "124", "126", "127"}
 
 
 @dataclass
@@ -54,7 +55,19 @@ def fixtures(group="fixtures"):
                target="CC010" if group == "races" else "")
 
 
-def juliet(archive, directory):
+def juliet_target(filename, wide):
+    match = re.fullmatch(r"CWE(\d+)_.*_(01|31|32|34|42)\.cpp", filename)
+    if not match:
+        return None
+    cwe, variant = match.groups()
+    if variant == "01" and wide and cwe in BOUNDS_CWE:
+        return "CC009"
+    if wide or variant == "01":
+        return CWE.get(cwe)
+    return None
+
+
+def juliet(archive, directory, *, wide=False):
     if digest(archive) != JULIET_SHA256:
         raise ValueError("Expected the original NIST Juliet C/C++ 1.3 archive")
     directory.mkdir()
@@ -64,8 +77,8 @@ def juliet(archive, directory):
                 (directory / Path(name).name).write_bytes(suite.read(name))
         for name in sorted(suite.namelist()):
             filename = Path(name).name
-            match = re.fullmatch(r"CWE(401|415|416|590|762)_.*_01\.cpp", filename)
-            if not match:
+            target = juliet_target(filename, wide)
+            if not target:
                 continue
             source = directory / filename
             source.write_bytes(suite.read(name))
@@ -75,11 +88,12 @@ def juliet(archive, directory):
                 fn = re.fullmatch(r"(?:static )?void (bad|goodG2B|goodB2G)\(\)", row)
                 if fn:
                     end = next(i for i in range(start + 1, len(lines)+1) if lines[i-1] == "}")
-                    want = CWE[match[1]] if fn[1] == "bad" else "ok"
+                    want = target if fn[1] == "bad" else "ok"
                     labels.append((start, end, want, fn[1]))
             if not labels or labels[0][2] == "ok" or len(labels) < 2:
                 raise ValueError(f"unexpected Juliet labels in {filename}")
-            yield Case("juliet", filename, source, labels=tuple(labels), target=CWE[match[1]],
+            yield Case("juliet-wide" if wide else "juliet", filename, source,
+                       labels=tuple(labels), target=target,
                        revision=JULIET_SHA256)
 
 

@@ -14,6 +14,11 @@ constexpr int kSteps = 30000;
 constexpr int kStates = 128;
 constexpr int kVisits = 128;
 constexpr int kDepth = 4;
+enum class PathAction
+{
+  Stop = 0,
+  Continue
+};
 struct Value
 {
   int target_{};
@@ -60,6 +65,7 @@ struct State
   std::map<int, bool> conditions_;
   std::map<int, int> globals_;
   std::set<int> exposed_;
+  std::set<int> unresolved_pointers_;
   std::map<std::pair<int, int>, int> cases_;
   std::vector<Note> guards_;
   int next_group_{1};
@@ -68,6 +74,33 @@ struct State
   bool unnamed_enum_{};
   bool uncertain_bounds_{};
 };
+// An unresolved pointer reference can designate any exposed pointer slot or
+// another unresolved reference. A write invalidates those alternatives in both
+// directions, but leaves independent copies of the pointer value intact.
+void InvalidateAliases(State &p_state, int p_written)
+{
+  const auto &unresolved = p_state.unresolved_pointers_;
+  if (unresolved.empty())
+  {
+    return;
+  }
+  const auto forget = [&](int p_slot)
+  {
+    if (p_slot != p_written && !p_state.slots_[p_slot].owns_)
+    {
+      p_state.slots_[p_slot] = Value{.predicate_ = p_state.next_predicate_++};
+    }
+  };
+  if (unresolved.contains(p_written))
+  {
+    std::ranges::for_each(p_state.exposed_, forget);
+  }
+  else if (!p_state.exposed_.contains(p_written))
+  {
+    return;
+  }
+  std::ranges::for_each(unresolved, forget);
+}
 Slot Binding(const Storage &p_block, const Value &p_address)
 {
   if (p_address.member_)
@@ -122,23 +155,24 @@ private:
   void Execute(State &p_state, const Instruction &p_op);
   void Exit(State &p_state, const Instruction &p_op, Value p_result);
   void ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
-                 int p_target);
+                 int p_target, PathAction p_action = PathAction::Stop);
   void Allocate(State &p_state, const Instruction &p_op, int p_out, Value p_old);
   void Free(State &p_state, Value p_value, Family p_family, const Location &p_at);
   void Drop(State &p_state, int p_slot, const Location &p_at);
   void SetOwner(State &p_state, int p_slot, Value p_value, const Instruction &p_op);
   void Escape(State &p_state, Value p_value, bool p_opaque);
+  void InvalidateExposed(State &p_state);
   void EscapeFields(State &p_state);
   void Branch(State &p_state, const Instruction &p_op, int p_source);
 };
 
 void Engine::ReportBug(State &p_state, const Location &p_at, int p_rule, const std::string &p_text,
-                       int p_target)
+                       int p_target, PathAction p_action)
 {
   auto notes = p_state.memory_[p_target].history_;
   notes.insert(notes.end(), p_state.guards_.begin(), p_state.guards_.end());
   report_.findings_.push_back({p_at, p_rule, p_text, std::move(notes)});
-  if (p_rule != 6)
+  if (p_action == PathAction::Stop)
   {
     p_state.stop_ = true;
   }
@@ -449,6 +483,20 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
     }
   }
 }
+void Engine::InvalidateExposed(State &p_state)
+{
+  if (p_state.exposed_.empty())
+  {
+    return;
+  }
+  const auto forget = [&](int p_slot)
+  {
+    Escape(p_state, p_state.slots_[p_slot], true);
+    p_state.slots_[p_slot] = Value{.predicate_ = p_state.next_predicate_++};
+  };
+  std::ranges::for_each(p_state.unresolved_pointers_, forget);
+  std::ranges::for_each(p_state.exposed_, forget);
+}
 void Engine::EscapeFields(State &p_state)
 {
   // Resolve reachability at exit, after helper writes and local cleanups. Each
@@ -505,15 +553,25 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
   }
   p_state.frames_.pop_back();
   // Field slots may belong to a caller object even when first accessed in a helper.
+  auto &unresolved = p_state.unresolved_pointers_;
+  unresolved.erase(unresolved.lower_bound(base), unresolved.lower_bound(base + fn.slots_));
   std::fill_n(p_state.slots_.begin() + base, fn.slots_, Value{});
   if (p_result.target_ &&
       (fn.result_ == Kind::Borrow || fn.result_ == Kind::Raw || fn.result_ == Kind::Reference))
   {
-    const auto &block = p_state.memory_[p_result.target_];
+    auto &block = p_state.memory_[p_result.target_];
     if (block.ended_ && !block.unknown_)
     {
-      ReportBug(p_state, p_op.at_, 2, "returned borrow outlives its target", p_result.target_);
-      return;
+      // On targets that copy invalid pointer values, the caller can still release or use
+      // this exact allocation. A dangling reference or view has no such raw return contract.
+      const bool propagate = fn.result_ == Kind::Raw && block.freed_ && !p_state.frames_.empty();
+      ReportBug(p_state, p_op.at_, 2, "returned borrow outlives its target", p_result.target_,
+                propagate ? PathAction::Continue : PathAction::Stop);
+      if (!propagate)
+      {
+        return;
+      }
+      Remember(block, p_op.at_, "released address returned here");
     }
   }
   if (fn.result_ == Kind::Plain && p_result.target_)
@@ -544,7 +602,8 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     }
     if (!p_state.unnamed_enum_)
     {
-      ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i));
+      ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i),
+                PathAction::Continue);
     }
   }
 }
@@ -620,10 +679,15 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   {
     const auto &block = p_state.memory_[a.target_];
     const auto binding = Binding(block, a);
-    if (binding && !block.unknown_)
+    const bool raw = p_op.op_ == Op::IndirectOwner && p_op.kind_ == Kind::Raw;
+    const auto scratch = frame.base_ + p_op.out_ - 1;
+    // An opaque call may have replaced the stored value without changing which
+    // slot the address denotes. Escape has already invalidated that value.
+    if (binding && (raw || !block.unknown_))
     {
       if (p_op.op_ == Op::IndirectOwner)
       {
+        p_state.unresolved_pointers_.erase(scratch);
         frame.slots_[p_op.out_] = binding;
       }
       else
@@ -633,9 +697,20 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     }
     else
     {
-      slots[out] = {};
       Gap("indirect load");
-      if (p_op.op_ == Op::IndirectOwner)
+      if (p_op.op_ == Op::Load)
+      {
+        slots[out] = {};
+      }
+      else if (p_op.kind_ == Kind::Raw)
+      {
+        // A previous loop iteration may have resolved this reference to a real slot.
+        // Use its original scratch slot for the unknown binding, leaving unrelated locals intact.
+        p_state.unresolved_pointers_.insert(scratch);
+        frame.slots_[p_op.out_] = scratch;
+        slots[scratch] = Value{.predicate_ = p_state.next_predicate_++};
+      }
+      else
       {
         report_.skipped_ = true;
       }
@@ -659,6 +734,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       if (from && !source_block.unknown_ && !slots[binding].owns_)
       {
         slots[binding] = Borrow(slots[from]);
+        InvalidateAliases(p_state, binding);
         break;
       }
     }
@@ -671,12 +747,14 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
         if (!slots[slot].owns_)
         {
           slots[slot] = {};
+          InvalidateAliases(p_state, slot);
         }
       }
     }
     if (binding && !slots[binding].owns_)
     {
       slots[binding] = {};
+      InvalidateAliases(p_state, binding);
     }
     break;
   }
@@ -695,6 +773,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     if (binding)
     {
       slots[binding] = Borrow(slots[right]);
+      if (p_op.kind_ == Kind::Raw)
+      {
+        InvalidateAliases(p_state, binding);
+      }
     }
     else if (p_op.kind_ == Kind::Raw || p_op.kind_ == Kind::Borrow)
     {
@@ -802,6 +884,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   {
     const auto b = slots[right].integer_;
     const auto &op = p_op.text_;
+    if (p_op.kind_ == Kind::Raw)
+    {
+      InvalidateAliases(p_state, out);
+    }
     slots[out] = {};
     if (!b || *b < INT32_MIN || *b > INT32_MAX)
     {
@@ -920,6 +1006,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     else
     {
       slots[out] = Borrow(a);
+      if (p_op.kind_ == Kind::Raw)
+      {
+        InvalidateAliases(p_state, out);
+      }
     }
     break;
   case Op::Borrow:
@@ -966,6 +1056,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       break;
     }
     slots[out] = Borrow(a);
+    InvalidateAliases(p_state, out);
     if (__builtin_add_overflow(a.offset_, *index * std::max(1, p_op.bytes_), &slots[out].offset_))
     {
       Gap("pointer offset overflow");
@@ -1034,6 +1125,8 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   case Op::Swap:
     std::swap(slots[source], slots[right]);
+    InvalidateAliases(p_state, source);
+    InvalidateAliases(p_state, right);
     break;
   case Op::Escape:
     Escape(p_state, a, false);
@@ -1053,11 +1146,16 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Opaque:
     Gap(p_op.op_ == Op::Call && program_->contains(p_op.number_) ? "call depth limit"
                                                                  : "opaque call");
-    for (const auto slot : p_state.exposed_)
+    // A retained reference may replace the pointer now or on a later call. Other
+    // copies of the old pointer still identify the original allocation.
+    for (const auto arg : p_op.mutable_pointers_)
     {
-      Escape(p_state, slots[slot], true);
-      slots[slot] = Value{.predicate_ = p_state.next_predicate_++};
+      if (arg)
+      {
+        p_state.exposed_.insert(frame.slots_[arg]);
+      }
     }
+    InvalidateExposed(p_state);
     for (auto arg : p_op.args_)
     {
       Escape(p_state, slots[frame.slots_[arg]], true);

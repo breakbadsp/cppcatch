@@ -249,7 +249,8 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build/cppcatch")
     parser.add_argument("--output", type=Path, default=ROOT / "build/benchmark.json")
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("--suite", nargs="+", choices=["fixtures", "extensions", "bounds", "races", "juliet", "projects", "history", "database", "compatibility"],
+    parser.add_argument("--suite", nargs="+", choices=["fixtures", "extensions", "bounds", "races",
+                        "juliet", "juliet-wide", "projects", "history", "database", "compatibility"],
                         default=["fixtures"])
     parser.add_argument("--root", type=Path, default=Path.home() / "src")
     parser.add_argument("--juliet", type=Path, default=ROOT / "build/juliet.zip")
@@ -270,6 +271,7 @@ def main():
         sources = {"fixtures": fixtures, "extensions": lambda: fixtures("extensions"),
                    "bounds": lambda: fixtures("bounds"), "races": lambda: fixtures("races"),
                    "juliet": lambda: juliet(args.juliet, Path(work)/"juliet"),
+                   "juliet-wide": lambda: juliet(args.juliet, Path(work)/"juliet-wide", wide=True),
                    "projects": lambda: projects(args.root.resolve()),
                    "compatibility": lambda: compatibility(args.root.resolve()),
                    "history": lambda: history(args.root.resolve(), Path(work)),
@@ -304,7 +306,8 @@ def main():
             if previous:
                 display = percent(previous["groups"][name][key]) + " -> " + display
             metrics.append(f"{key} {display}")
-            labelled = name in {"fixtures", "extensions", "bounds", "races", "juliet", "history"}
+            labelled = name in {"fixtures", "extensions", "bounds", "races", "juliet",
+                                "juliet-wide", "history"}
             if (key == "coverage" or labelled) and (value is None or value < minimum):
                 group["unmet_targets"].append(key)
                 failed |= args.gate

@@ -68,6 +68,217 @@ def check_cli(directory):
     assert json.loads(invalid.stdout)["parse_error"] and "error:" in invalid.stderr
 
 
+def check_return_trace(directory):
+    source = directory / "returned.cpp"
+    source.write_text("""int *Dispose(int *p)
+{
+  delete p;
+  return p;
+}
+void Caller()
+{
+  int *alias = Dispose(new int(1));
+  delete alias;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    assert [f["status"] for f in report["functions"]] == ["complete", "complete"], report
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [(4, "CC002"), (9, "CC003")], report
+    assert [(line(n), n["message"]) for n in report["findings"][1]["notes"]] == [
+        (8, "storage acquired here"), (3, "storage released here"),
+        (4, "released address returned here")], report
+
+
+def check_retained_slot(directory):
+    source = directory / "retained.cpp"
+    source.write_text("""void Register(int *&);
+void Refresh();
+void Caller()
+{
+  int *value = nullptr;
+  Register(value);
+  value = new int(1);
+  int *alias = value;
+  delete value;
+  Refresh();
+  delete value;
+  delete alias;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    caller, = report["functions"]
+    assert caller["status"] == "partial" and caller["reasons"] == ["opaque call"], report
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [(12, "CC003")], report
+
+
+def check_reference_gaps(directory):
+    source = directory / "references.cpp"
+    source.write_text("""void Refresh(int *&);
+void Tick();
+struct Replace { explicit Replace(int *&); };
+void Unknown(int **pp) {
+  auto *q = new int(1);
+  delete q;
+  Refresh(*pp);
+  delete q;
+}
+void Construct() {
+  auto *v = new int(1);
+  delete v;
+  Replace r(v);
+  delete v;
+}
+void Temporary() {
+  auto *v = new int(1);
+  int *alias = v;
+  delete v;
+  (void)Replace{v};
+  delete v;
+  delete alias;
+}
+void Retain() {
+  int *v = nullptr;
+  Replace r(v);
+  v = new int(1);
+  delete v;
+  Tick();
+  delete v;
+}
+void Set(int *&x) { x = nullptr; }
+void Visible(int **pp) {
+  auto *q = new int(1);
+  delete q;
+  Set(*pp);
+  delete q;
+}
+int *exposed;
+void Uncertain(int **pp) {
+  exposed = new int(1);
+  delete exposed;
+  Set(*pp);
+  delete exposed;
+}
+void Loop(int **unknown) {
+  auto *v = new int(1);
+  auto **p = &v;
+  delete v;
+  for (int i = 0; i < 2; ++i) {
+    int *&slot = *p;
+    p = unknown;
+  }
+  delete v;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    statuses = {f["name"]: (f["status"], f["reasons"]) for f in report["functions"]}
+    opaque = ("partial", ["opaque call"])
+    indirect = ("partial", ["indirect load"])
+    assert statuses == {
+        "Unknown": ("partial", ["indirect load", "opaque call"]),
+        "Construct": opaque, "Temporary": opaque, "Retain": opaque,
+        "Set": ("complete", []), "Visible": indirect, "Uncertain": indirect, "Loop": indirect,
+    }, report
+    # The temporary can replace v, but cannot replace its separately copied alias.
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [
+        (8, "CC003"), (22, "CC003"), (37, "CC003"), (54, "CC003")], report
+
+
+def check_later_reference_writes(directory):
+    source = directory / "later.cpp"
+    source.write_text("""void Register(int **);
+void Known() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  v = new int(1);
+  delete v;
+  slot = new int(2);
+  delete v;
+}
+int *exposed;
+void Unknown(int **pp) {
+  int *&s = *pp;
+  exposed = new int(1);
+  delete exposed;
+  s = nullptr;
+  delete exposed;
+}
+void Reverse(int **pp) {
+  int *&slot = *pp;
+  slot = new int;
+  delete slot;
+  exposed = new int;
+  delete slot;
+}
+void KnownReverse() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  slot = new int(1);
+  delete slot;
+  v = new int(2);
+  delete slot;
+}
+void KnownCopy() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  v = new int;
+  auto *old = v;
+  delete v;
+  slot = new int;
+  delete old;
+}
+void Replace(int *&slot) {
+  slot = nullptr;
+}
+void ViaHelper(int **pp) {
+  int *&alias = *pp;
+  exposed = new int;
+  delete exposed;
+  Replace(alias);
+  delete exposed;
+}
+int count;
+void Unrelated(int **pp) {
+  int *&slot = *pp;
+  slot = new int;
+  delete slot;
+  count = 1;
+  delete slot;
+}
+void ExactAlias() {
+  int *v = nullptr;
+  int **pp = &v;
+  Register(pp);
+  int *&slot = *pp;
+  slot = new int;
+  delete v;
+  delete slot;
+}
+""")
+    result = run("--json", source, "--", "-std=c++20", expected=1)
+    report = json.loads(result.stdout)
+    statuses = {f["name"]: (f["status"], f["reasons"]) for f in report["functions"]}
+    opaque = ("partial", ["opaque call"])
+    indirect = ("partial", ["indirect load"])
+    assert statuses == {
+        "Known": opaque, "KnownReverse": opaque, "KnownCopy": opaque, "ExactAlias": opaque,
+        "Unknown": indirect, "Reverse": indirect, "ViaHelper": indirect, "Unrelated": indirect,
+        "Replace": ("complete", []),
+    }, report
+    # A copied value stays stale. A scalar write cannot rebind a pointer. A known
+    # address still identifies its slot after a call that can replace the value.
+    assert [(line(f), f["rule"]) for f in report["findings"]] == [
+        (46, "CC003"), (64, "CC003"), (73, "CC003")], report
+
+
 def check_cleanup(directory):
     source = directory / "order.cpp"
     source.write_text("""#include <cstdio>
@@ -101,4 +312,8 @@ check_suite(fixtures)
 check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
     check_cli(Path(temp))
+    check_return_trace(Path(temp))
+    check_retained_slot(Path(temp))
+    check_reference_gaps(Path(temp))
+    check_later_reference_writes(Path(temp))
     check_cleanup(Path(temp))

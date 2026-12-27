@@ -94,6 +94,7 @@ struct Instruction
   std::string text_{};
   std::vector<Slot> args_{};
   std::vector<Slot> mutable_scalars_{};
+  std::vector<Slot> mutable_pointers_{};
 };
 struct Parameter
 {

@@ -136,6 +136,19 @@ struct CaptureParam
   const ValueDecl *decl_;
   bool indirect_;
 };
+struct CallArguments
+{
+  std::vector<Slot> slots_;
+  std::vector<Slot> mutable_pointers_;
+  std::vector<Slot> mutable_scalars_;
+
+  void Attach(Instruction &p_op) &&
+  {
+    p_op.args_ = std::move(slots_);
+    p_op.mutable_pointers_ = std::move(mutable_pointers_);
+    p_op.mutable_scalars_ = std::move(mutable_scalars_);
+  }
+};
 struct Cleanup
 {
   Slot slot_;
@@ -220,6 +233,9 @@ private:
   void Convert(Slot p_out, Slot p_in, QualType p_type, SourceLocation p_at);
   [[nodiscard]] std::optional<int> Literal(ExprPtr p_expr) const;
   Slot ExprSlot(ExprPtr p_expr, bool p_bind = false, bool p_write = false);
+  Slot PointerSlot(ExprPtr p_expr);
+  void Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoType *p_prototype,
+                unsigned p_index);
   Slot LowerCall(const CallExpr &p_call, bool p_bind);
   Slot Construct(const CXXConstructExpr &p_ctor);
   Slot Binary(const BinaryOperator &p_expr);
@@ -610,14 +626,16 @@ Slot Lower::Invoke(const CXXOperatorCallExpr &p_call, bool p_bind)
     Gap(at, "unknown closure");
     return Unknown(at);
   }
-  auto args = closures_.at(closure);
+  CallArguments args;
+  args.slots_ = closures_.at(closure);
+  const auto *prototype = fn->getType()->getAs<FunctionProtoType>();
   unsigned effects = 0;
   // The closure expression precedes the call arguments in C++17 and later.
   for (unsigned i = 1; i < p_call.getNumArgs(); ++i)
   {
     const auto *arg = p_call.getArg(i);
     effects += arg->HasSideEffects(*context_);
-    args.push_back(ExprSlot(arg));
+    Argument(args, arg, prototype, i - 1);
   }
   if (effects > 1)
   {
@@ -626,7 +644,7 @@ Slot Lower::Invoke(const CXXOperatorCallExpr &p_call, bool p_bind)
   const auto result = Fresh();
   auto &op = Emit(Op::Call, at, result);
   op.number_ = Id(*fn);
-  op.args_ = std::move(args);
+  std::move(args).Attach(op);
   return CallResult(result, p_call, p_bind);
 }
 void Lower::Declare(const VarDecl &p_decl)
@@ -649,7 +667,9 @@ void Lower::Declare(const VarDecl &p_decl)
   else if (type->isReferenceType() && init)
   {
     const auto start = temps_.size();
-    const auto source = ExprSlot(init, kind == Kind::Plain);
+    const auto source = kind == Kind::Raw && !type.getNonReferenceType().isConstQualified()
+                            ? PointerSlot(init)
+                            : ExprSlot(init, kind == Kind::Plain);
     if (IsOwner(kind) || kind == Kind::Raw || kind == Kind::String || kind == Kind::Borrow)
     {
       slots_[&p_decl] = source;
@@ -1651,20 +1671,17 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
   const auto kind = Classify(p_ctor.getType());
   const auto at = p_ctor.getExprLoc();
   const auto *first = p_ctor.getNumArgs() ? p_ctor.getArg(0) : nullptr;
-  const auto source = ExprSlot(first);
-  std::vector<Slot> args;
-  if (first)
-  {
-    args.push_back(source);
-  }
-  for (unsigned i = 1; i < p_ctor.getNumArgs(); ++i)
+  const auto *prototype = p_ctor.getConstructor()->getType()->getAs<FunctionProtoType>();
+  CallArguments args;
+  for (unsigned i = 0; i < p_ctor.getNumArgs(); ++i)
   {
     const auto *arg = p_ctor.getArg(i);
-    if (!isa<CXXDefaultArgExpr>(arg))
+    if (!i || !isa<CXXDefaultArgExpr>(arg))
     {
-      args.push_back(ExprSlot(arg));
+      Argument(args, arg, prototype, i);
     }
   }
+  const auto source = first ? args.slots_.front() : 0;
   if (kind == Kind::String)
   {
     if (first)
@@ -1702,8 +1719,8 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
         return out;
       }
     }
-    if (kind == Kind::Unique && Deleter(p_ctor.getType()) == Family::None && args.size() < 2 &&
-        !IsOwner(Classify(first->getType())))
+    if (kind == Kind::Unique && Deleter(p_ctor.getType()) == Family::None &&
+        args.slots_.size() < 2 && !IsOwner(Classify(first->getType())))
     {
       Gap(at, "custom deleter");
       return out;
@@ -1723,9 +1740,9 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
   }
   if (isa<CXXTemporaryObjectExpr>(&p_ctor))
   {
-    if (!args.empty())
+    if (!args.slots_.empty())
     {
-      Emit(Op::Opaque, at, Fresh()).args_ = std::move(args);
+      std::move(args).Attach(Emit(Op::Opaque, at, Fresh()));
     }
     else
     {
@@ -1736,10 +1753,65 @@ Slot Lower::Construct(const CXXConstructExpr &p_ctor)
   if (!p_ctor.getConstructor()->isTrivial() && (first || p_ctor.getConstructor()->isUserProvided()))
   {
     const auto result = Fresh();
-    Emit(Op::Opaque, at, result).args_ = std::move(args);
+    std::move(args).Attach(Emit(Op::Opaque, at, result));
     return result;
   }
   return Unknown(at);
+}
+// A mutable pointer reference names the caller's slot. Loading a copy here would
+// leave a stale target in the caller when a helper replaces the pointer.
+Slot Lower::PointerSlot(ExprPtr p_expr)
+{
+  Depth guard{&depth_};
+  if (++depth_ > 160 || Pc() > 16000)
+  {
+    failed_ = true;
+    return 0;
+  }
+  const auto *expr = Strip(p_expr);
+  const auto at = expr->getExprLoc();
+  if (const auto *unary = dyn_cast<UnaryOperator>(expr); unary && unary->getOpcode() == UO_Deref)
+  {
+    const auto address = ExprSlot(unary->getSubExpr());
+    Emit(Op::Use, at, 0, address);
+    const auto slot = Fresh();
+    Emit(Op::IndirectOwner, at, slot, address).kind_ = Kind::Raw;
+    return slot;
+  }
+  if (const auto *cond = dyn_cast<ConditionalOperator>(expr); cond && cond->isGLValue())
+  {
+    const auto address = Fresh();
+    const auto no = Jump(Op::Branch, at, ExprSlot(cond->getCond()));
+    Emit(Op::FieldAddress, at, address, 0, PointerSlot(cond->getTrueExpr()));
+    const auto done = Jump(Op::Jump, at);
+    Patch(no);
+    Emit(Op::FieldAddress, at, address, 0, PointerSlot(cond->getFalseExpr()));
+    Patch(done);
+    const auto slot = Fresh();
+    Emit(Op::IndirectOwner, at, slot, address).kind_ = Kind::Raw;
+    return slot;
+  }
+  return ExprSlot(p_expr);
+}
+void Lower::Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoType *p_prototype,
+                     unsigned p_index)
+{
+  const auto type = p_prototype && p_index < p_prototype->getNumParams()
+                        ? p_prototype->getParamType(p_index)
+                        : QualType{};
+  const bool writable =
+      !type.isNull() && type->isReferenceType() && !type.getNonReferenceType().isConstQualified();
+  if (writable && type.getNonReferenceType()->isPointerType())
+  {
+    p_args.slots_.push_back(PointerSlot(p_arg));
+    p_args.mutable_pointers_.push_back(p_args.slots_.back());
+    return;
+  }
+  p_args.slots_.push_back(ExprSlot(p_arg));
+  if (writable && type.getNonReferenceType()->isArithmeticType())
+  {
+    p_args.mutable_scalars_.push_back(p_args.slots_.back());
+  }
 }
 Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
 {
@@ -1767,13 +1839,25 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
                        ((!member && (!method || method->isStatic())) ||
                         (method && member && !method->isVariadic() && !method->isVirtual() &&
                          !method->isStatic() && method->hasBody() && record_receiver));
-  std::vector<Slot> args;
-  for (const auto *arg : p_call.arguments())
+  const auto callee_type = callee ? callee->getType() : p_call.getCallee()->getType();
+  const auto signature = callee_type->isPointerType() ? callee_type->getPointeeType() : callee_type;
+  const auto *prototype = signature->getAs<FunctionProtoType>();
+  const unsigned offset = isa<CXXOperatorCallExpr>(p_call) && method && !method->isStatic() ? 1 : 0;
+  CallArguments arguments;
+  auto &args = arguments.slots_;
+  for (unsigned i = 0; i < p_call.getNumArgs(); ++i)
   {
-    if (!isa<CXXDefaultArgExpr>(arg) || visible)
+    const auto *arg = p_call.getArg(i);
+    if (isa<CXXDefaultArgExpr>(arg) && !visible)
+    {
+      continue;
+    }
+    if (i < offset)
     {
       args.push_back(ExprSlot(arg));
+      continue;
     }
+    Argument(arguments, arg, prototype, i - offset);
   }
   const auto first = args.empty() ? 0 : args.front();
   const auto second = args.size() > 1 ? args[1] : 0;
@@ -1892,7 +1976,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       const auto *record = context_->getBaseElementType(type)->getAsCXXRecordDecl();
       if (record && !args.empty() && !type->isArrayType())
       {
-        Emit(Op::Opaque, at, Fresh()).args_ = args;
+        std::move(arguments).Attach(Emit(Op::Opaque, at, Fresh()));
       }
       else if (record && record->hasDefinition() && record->hasUserDeclaredDestructor() &&
                !record->hasTrivialDestructor())
@@ -2037,21 +2121,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   }
   auto &op = Emit(visible ? Op::Call : Op::Opaque, at, out);
   op.number_ = visible ? Id(*callee) : 0;
-  if (callee)
-  {
-    const unsigned offset =
-        isa<CXXOperatorCallExpr>(p_call) && method && !method->isStatic() ? 1 : 0;
-    for (unsigned i = 0; i < callee->getNumParams() && i + offset < args.size(); ++i)
-    {
-      const auto type = callee->getParamDecl(i)->getType();
-      if (type->isReferenceType() && type.getNonReferenceType()->isArithmeticType() &&
-          !type.getNonReferenceType().isConstQualified())
-      {
-        op.mutable_scalars_.push_back(args[i + offset]);
-      }
-    }
-  }
-  op.args_ = std::move(args);
+  std::move(arguments).Attach(op);
   return CallResult(out, p_call, p_bind);
 }
 void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
