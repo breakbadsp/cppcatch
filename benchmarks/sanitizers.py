@@ -28,6 +28,8 @@ def check(group, sanitizer, rule, signature, compiler, binary, directory):
     driver.append("int main(int argc, char **argv) { switch (std::atoi(argv[1])) {")
     for i, label in enumerate(selected):
         function = label["name"].split("()")[0].split()[-1]
+        if function == "SharedCounter::Separate":
+            function = "counter.Separate"  # Exercise the alias of this and the global.
         driver.append(f"case {i}: {function}(); break;")
     driver.append("} }")
     source.write_text("\n".join(driver))

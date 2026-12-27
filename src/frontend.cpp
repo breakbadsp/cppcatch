@@ -162,6 +162,7 @@ private:
   Program program_;
   std::map<const FunctionDecl *, int> ids_;
   std::map<const ValueDecl *, Slot> slots_;
+  std::map<const Decl *, int> globals_;
   std::map<Slot, Slot> addresses_;
   Slot self_{};
   std::map<Slot, std::vector<Slot>> closures_;
@@ -223,7 +224,8 @@ private:
   Slot Construct(const CXXConstructExpr &p_ctor);
   Slot Binary(const BinaryOperator &p_expr);
   int Bytes(QualType p_type) const;
-  Slot Local(SourceLocation p_at, Family p_family, bool p_temp = false, int p_bytes = 0);
+  Slot Local(SourceLocation p_at, Family p_family, bool p_temp = false, int p_bytes = 0,
+             int p_length = -1);
   Slot Temp(Kind p_kind);
   void Assign(Slot p_to, Slot p_from, ExprPtr p_expr, Kind p_kind, SourceLocation p_at);
   Slot Unknown(SourceLocation p_at);
@@ -258,8 +260,8 @@ Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slo
       "opaque",   "call",       "branch",        "jump",           "return",      "test",
       "add",      "end-object", "gap",           "field",          "copy-fields", "bind",
       "store",    "load",       "field-address", "indirect-owner", "terminate",   "stack-allocate",
-      "multiply", "convert",    "compound",      "clobber"};
-  static_assert(std::size(kNames) == std::to_underlying(Op::Clobber) + 1);
+      "multiply", "convert",    "compound",      "clobber",        "complement",  "length"};
+  static_assert(std::size(kNames) == std::to_underlying(Op::Length) + 1);
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -312,12 +314,13 @@ int Lower::Bytes(QualType p_type) const
   const auto bytes = context_->getTypeSizeInChars(p_type).getQuantity();
   return bytes > 0 && bytes <= INT_MAX ? static_cast<int>(bytes) : 0;
 }
-Slot Lower::Local(SourceLocation p_at, Family p_family, bool p_temp, int p_bytes)
+Slot Lower::Local(SourceLocation p_at, Family p_family, bool p_temp, int p_bytes, int p_length)
 {
   const Slot slot = Fresh();
   auto &op = Emit(Op::Local, p_at, slot);
   op.family_ = p_family;
   op.bytes_ = p_bytes;
+  op.length_ = p_length;
   if (p_family == Family::Stack)
   {
     (p_temp ? temps_ : locals_).push_back({slot, Op::Destroy});
@@ -673,8 +676,27 @@ void Lower::Declare(const VarDecl &p_decl)
       const auto source = ExprSlot(init);
       Emit(Op::Use, at, 0, source);
     }
+    int length = -1;
+    if (type->isArrayType() && init && !global)
+    {
+      const auto element = context_->getBaseElementType(type);
+      if (const auto *list = dyn_cast<InitListExpr>(Strip(init));
+          list && list->getNumInits() && (element->isPointerType() || element->isRecordType()))
+      {
+        Gap(at, "array element initialization", false);
+      }
+      if (const auto *literal = dyn_cast<StringLiteral>(Strip(init));
+          literal && literal->getLength() <= 65536)
+      {
+        length = 0;
+        while (static_cast<unsigned>(length) < literal->getLength() && literal->getCodeUnit(length))
+        {
+          ++length;
+        }
+      }
+    }
     slots_[&p_decl] = Local(at, global ? Family::Static : Family::Stack, false,
-                            type->isArrayType() ? Bytes(type) : 0);
+                            type->isArrayType() ? Bytes(type) : 0, length);
   }
   else
   {
@@ -915,6 +937,12 @@ void Lower::Body(StmtPtr p_stmt)
   {
     if (const auto *expr = ret->getRetValue())
     {
+      const auto *record = expr->getType()->getAsCXXRecordDecl();
+      if (fn_->result_ == Kind::Plain && record && !record->isInStdNamespace() &&
+          !record->isLambda())
+      {
+        Gap(at, "record returned by value", false);
+      }
       const auto value = ExprSlot(expr, fn_->result_ == Kind::Reference);
       Assign(result_, value, expr, fn_->result_, at);
     }
@@ -1109,7 +1137,9 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     {
       Emit(Op::Use, at, 0, left).bytes_ = Bytes(lhs->getType());
     }
-    if (isa<DeclRefExpr, MemberExpr>(Strip(lhs)) && !references_.contains(left))
+    if ((isa<DeclRefExpr, MemberExpr>(Strip(lhs)) ||
+         (isa<ArraySubscriptExpr>(Strip(lhs)) && lhs->getType()->isPointerType())) &&
+        !references_.contains(left))
     {
       Assign(left, right, rhs, Classify(lhs->getType()), at);
     }
@@ -1169,9 +1199,19 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
       op.bytes_ = Bytes(lhs->getType()->getPointeeType());
     }
     op.number_ = *literal * (opcode == BO_Add ? 1 : -1);
+    if (!pointer && p_expr.getType()->isUnsignedIntegerType())
+    {
+      Convert(out, out, p_expr.getType(), at);
+    }
     return out;
   }
-  ExprSlot(rhs);
+  const auto right = ExprSlot(rhs);
+  if (p_expr.isComparisonOp() && lhs->getType()->isIntegerType() && rhs->getType()->isIntegerType())
+  {
+    const auto out = Fresh();
+    Emit(Op::Test, at, out, left, right).text_ = p_expr.getOpcodeStr().str();
+    return out;
+  }
   if (p_expr.getType()->isPointerType())
   {
     Gap(at, "symbolic offset", false);
@@ -1283,6 +1323,12 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       {
         slots_[decl] = Local(at, Family::Static, false, Bytes(decl->getType()));
       }
+      else if (const auto *var = dyn_cast<VarDecl>(decl); var && var->hasGlobalStorage())
+      {
+        fn_->globals_[slot] =
+            globals_.try_emplace(var->getCanonicalDecl(), static_cast<int>(globals_.size() + 1))
+                .first->second;
+      }
       else
       {
         Emit(Op::Unknown, at, slot);
@@ -1336,11 +1382,18 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
     op.family_ = alloc->isArray() ? Family::Array : Family::Scalar;
     op.number_ = nullable;
     op.extent_ = count;
+    op.heap_destructor_ = record && record->hasDefinition() &&
+                          record->hasUserDeclaredDestructor() && !record->hasTrivialDestructor();
     if (!alloc->isArray() || count)
     {
       op.bytes_ = Bytes(alloc->getAllocatedType());
     }
     const int done = nullable && init ? Jump(Op::Branch, at, out) : -1;
+    if (list && alloc->isArray() && list->getNumInits() &&
+        (record || alloc->getAllocatedType()->isPointerType()))
+    {
+      Gap(at, "array element initialization", false);
+    }
     if (list && record && !alloc->isArray())
     {
       InitializeRecord(out, *record, *list);
@@ -1406,6 +1459,13 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       }
       return Use(value, at, p_bind || unary->getType()->isArrayType(), Bytes(unary->getType()));
     }
+    if (opcode == UO_Not && unary->getType()->isIntegerType())
+    {
+      const auto out = Fresh();
+      Emit(Op::Complement, at, out, value);
+      Convert(out, out, unary->getType(), at);
+      return out;
+    }
     if (opcode == UO_LNot)
     {
       const auto out = Fresh();
@@ -1443,6 +1503,21 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
   {
     auto base = ExprSlot(index->getBase());
     const auto position = ExprSlot(index->getIdx());
+    if (!p_bind && (index->getType()->isRecordType() || index->getType()->isPointerType()))
+    {
+      const auto width = Bytes(index->getType());
+      Emit(Op::Use, at, 0, base, position).bytes_ = width;
+      const auto address = Fresh();
+      Emit(Op::Offset, at, address, base, position).bytes_ = width;
+      if (index->getType()->isPointerType() || IsOwner(Classify(index->getType())))
+      {
+        // Field ID zero is reserved for the value in a pointer or owner element.
+        const auto element = Fresh();
+        Emit(Op::Field, at, element, address);
+        return element;
+      }
+      return address;
+    }
     if (p_bind || index->getType()->isArrayType())
     {
       if (const auto num = Literal(index->getIdx()))
@@ -1706,6 +1781,14 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       Emit(Op::Terminate, at);
       return 0;
     }
+    if ((name == "strlen" || name == "wcslen") && args.size() == 1 &&
+        p_call.getType()->isIntegerType())
+    {
+      const auto out = Fresh();
+      Emit(Op::Length, at, out, first);
+      Emit(Op::Use, at, 0, first);
+      return out;
+    }
     if ((name == "strdup" || name == "wcsdup") && args.size() == 1 &&
         p_call.getType()->isPointerType())
     {
@@ -1783,6 +1866,16 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       {
         op.bytes_ = Bytes(context_->getAsArrayType(type)->getElementType());
         op.extent_ = first;
+      }
+      const auto *record = context_->getBaseElementType(type)->getAsCXXRecordDecl();
+      if (record && !args.empty() && !type->isArrayType())
+      {
+        Emit(Op::Opaque, at, Fresh()).args_ = args;
+      }
+      else if (record && record->hasDefinition() && record->hasUserDeclaredDestructor() &&
+               !record->hasTrivialDestructor())
+      {
+        Gap(at, "heap destructor", false);
       }
     }
     return out;

@@ -34,7 +34,9 @@ struct Storage
   Family family_{};
   bool freed_{}, ended_{}, external_{}, unknown_{}, transferred_{};
   std::vector<Note> history_;
-  std::map<int, int> fields_{};
+  std::map<std::pair<std::int64_t, int>, int> fields_{};
+  int length_{-1};
+  bool heap_destructor_{};
   int binding_{};
   std::optional<std::int64_t> bytes_{};
 };
@@ -54,6 +56,8 @@ struct State
   std::vector<Value> slots_{{}};
   std::vector<Storage> memory_{{}};
   std::map<int, bool> conditions_;
+  std::map<int, int> globals_;
+  std::set<int> exposed_;
   std::map<std::pair<int, int>, int> cases_;
   std::vector<Note> guards_;
   int next_group_{1};
@@ -145,6 +149,17 @@ void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vecto
     frame.slots_.push_back(static_cast<int>(p_state.slots_.size()));
     p_state.slots_.push_back({});
   }
+  for (const auto &[slot, id] : fn.globals_)
+  {
+    const auto [it, created] =
+        p_state.globals_.try_emplace(id, static_cast<int>(p_state.slots_.size()));
+    if (created)
+    {
+      p_state.slots_.push_back(Value{.predicate_ = p_state.next_predicate_++});
+      p_state.exposed_.insert(it->second);
+    }
+    frame.slots_[slot] = it->second;
+  }
   for (size_t i = 0; i < fn.parameters_.size(); ++i)
   {
     const auto &param = fn.parameters_[i];
@@ -207,6 +222,10 @@ void Engine::Free(State &p_state, Value p_value, Family p_family, const Location
   {
     ReportBug(p_state, p_at, 8, "manual release while a smart owner remains", p_value.target_);
     return;
+  }
+  if (block.heap_destructor_)
+  {
+    Gap("heap destructor");
   }
   block.freed_ = true;
   block.ended_ = true;
@@ -342,6 +361,8 @@ void Engine::Allocate(State &p_state, const Instruction &p_op, int p_out, Value 
   const auto id = static_cast<int>(p_state.memory_.size());
   p_state.memory_.push_back(Storage{
       p_op.family_, false, false, false, false, false, {{p_op.at_, "storage acquired here"}}});
+  p_state.memory_.back().length_ = p_op.length_;
+  p_state.memory_.back().heap_destructor_ = p_op.heap_destructor_;
   if (p_op.bytes_ > 0)
   {
     const auto count = p_op.extent_
@@ -393,6 +414,7 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
     {
       return;
     }
+    p_state.exposed_.insert(binding);
     auto &slot = p_state.slots_[binding];
     p_value = std::exchange(
         slot, Value{.predicate_ = p_state.next_predicate_++, .deleter_ = slot.deleter_});
@@ -619,14 +641,15 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   }
   case Op::Field:
   {
-    if (!a.target_ || a.offset_ || p_state.memory_[a.target_].unknown_)
+    if (!a.target_ || p_state.memory_[a.target_].unknown_)
     {
       Gap("unknown field base");
       report_.skipped_ = true;
       break;
     }
     auto &fields = p_state.memory_[a.target_].fields_;
-    auto [it, created] = fields.try_emplace(p_op.number_, static_cast<int>(slots.size()));
+    auto [it, created] =
+        fields.try_emplace(std::pair{a.offset_, p_op.number_}, static_cast<int>(slots.size()));
     if (created)
     {
       slots.push_back(Value{});
@@ -826,17 +849,43 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       Remember(p_state.memory_[a.target_], p_op.at_, "borrowed here");
     }
     break;
+  case Op::Complement:
+    slots[out] = a.integer_ ? Value{.integer_ = ~*a.integer_} : Value{};
+    break;
+  case Op::Length:
+  {
+    const auto &block = p_state.memory_[a.target_];
+    slots[out] = {};
+    if (!a.offset_ && !block.unknown_ && block.length_ >= 0)
+    {
+      slots[out].integer_ = block.length_;
+    }
+    else
+    {
+      Gap("unknown string length");
+    }
+    break;
+  }
   case Op::Offset:
+  {
+    const auto index = right ? slots[right].integer_ : std::optional<std::int64_t>(p_op.number_);
+    if (!index || *index < INT32_MIN || *index > INT32_MAX || (right && !p_op.bytes_))
+    {
+      Gap("symbolic element address");
+      report_.skipped_ = true;
+      break;
+    }
     slots[out] = Borrow(a);
-    if (__builtin_add_overflow(a.offset_,
-                               static_cast<std::int64_t>(p_op.number_) * std::max(1, p_op.bytes_),
-                               &slots[out].offset_))
+    if (__builtin_add_overflow(a.offset_, *index * std::max(1, p_op.bytes_), &slots[out].offset_))
     {
       Gap("pointer offset overflow");
       report_.skipped_ = true;
     }
     break;
+  }
   case Op::Use:
+    // Reads and writes share this event. Discard the initializer fact on either.
+    p_state.memory_[a.target_].length_ = -1;
     if (p_op.extent_ && slots[frame.slots_[p_op.extent_]].integer_ == 0)
     {
       break;
@@ -916,6 +965,11 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Opaque:
     Gap(p_op.op_ == Op::Call && program_->contains(p_op.number_) ? "call depth limit"
                                                                  : "opaque call");
+    for (const auto slot : p_state.exposed_)
+    {
+      Escape(p_state, slots[slot], false);
+      slots[slot] = Value{.predicate_ = p_state.next_predicate_++};
+    }
     for (auto arg : p_op.args_)
     {
       Escape(p_state, slots[frame.slots_[arg]], true);
@@ -946,9 +1000,15 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   case Op::Test:
   {
     const auto integer = a.target_ ? std::optional<std::int64_t>(1) : a.integer_;
+    if (right && (!integer || !slots[right].integer_))
+    {
+      slots[out] = Value{.predicate_ = p_state.next_predicate_++};
+      Gap("symbolic comparison");
+      break;
+    }
     if (integer)
     {
-      const auto n = p_op.number_;
+      const auto n = right ? *slots[right].integer_ : p_op.number_;
       const bool test = (p_op.text_ == "==" || p_op.text_ == "case") ? *integer == n
                         : p_op.text_ == "!="                         ? *integer != n
                         : p_op.text_ == "<"                          ? *integer < n

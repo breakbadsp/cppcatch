@@ -75,7 +75,9 @@ enum class Op
   Multiply,
   Convert,
   Compound,
-  Clobber
+  Clobber,
+  Complement,
+  Length
 };
 struct Instruction
 {
@@ -84,6 +86,8 @@ struct Instruction
   Slot out_{}, a_{}, b_{};
   int number_{};
   int bytes_{};
+  int length_{-1};
+  bool heap_destructor_{};
   Slot extent_{};
   Kind kind_{};
   Family family_{};
@@ -106,6 +110,7 @@ struct Function
   std::vector<Instruction> code_{};
   Slot slots_{};
   bool root_{};
+  std::map<Slot, int> globals_;
 };
 using Program = std::map<int, Function>;
 struct Note

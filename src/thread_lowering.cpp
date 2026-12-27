@@ -242,7 +242,7 @@ void Builder::AccessAt(Lane &p_lane, ExprPtr p_expr, bool p_write)
                 p_write,
                 p_lane.locks_};
   const auto *base = object.first;
-  access.reference_ = base && isa<ParmVarDecl>(base) && base->getType()->isReferenceType();
+  access.reference_ = !base || (isa<ParmVarDecl>(base) && base->getType()->isReferenceType());
   if (access.reference_ || !base || base->hasGlobalStorage())
   {
     const auto *type = decl->getType().getNonReferenceType().getCanonicalType().getTypePtr();
@@ -332,6 +332,10 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
     const auto *arg = Unwrap(p_ctor.getArg(i + 1));
     if (!param->getType()->isReferenceType())
     {
+      if (param->getType()->isRecordType())
+      {
+        return Gap("worker record copy");
+      }
       if (param->getType()->isPointerType())
       {
         const auto *address = dyn_cast<UnaryOperator>(arg);
@@ -506,6 +510,10 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
         if (isa<MaterializeTemporaryExpr>(original))
         {
           Walk(p_lane, original, p_depth + 1);
+          if (p_lane.id_ && !var->hasGlobalStorage())
+          {
+            p_lane.private_.insert(var);
+          }
           continue;
         }
         if (!Variable(init))

@@ -416,3 +416,63 @@ void StaticWrites()
   a.join();
   b.join();
 } // CC010
+void LocalTemporary()
+{
+  int &&value = 0;
+  value = 1;
+}
+void DistinctWorkerTemporaries()
+{
+  std::jthread a(LocalTemporary);
+  std::jthread b(LocalTemporary);
+} // ok
+void ReadPair(Pair p)
+{
+  int value = p.x;
+}
+void WorkerRecordCopy()
+{
+  Pair p{};
+  std::jthread writer([&] { ++p.x; });
+  std::jthread reader(ReadPair, p);
+} // partial:worker record copy
+struct SharedCounter
+{
+  int x;
+  void Run();
+  void Separate();
+};
+SharedCounter counter;
+void SharedCounter::Run()
+{
+  std::jthread worker([this] { ++x; });
+  ++counter.x;
+} // partial:unresolved data identity
+void SharedCounter::Separate()
+{
+  std::jthread worker([this] { ++x; });
+  worker.join();
+  ++counter.x;
+} // ok
+void ReadScalar(int x)
+{
+  int copy = x;
+}
+void ScalarWorkerCopy()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  std::jthread observer(ReadScalar, x);
+} // CC010
+void JoinedScalarCopy()
+{
+  int x = 0;
+  std::jthread worker([&] { ++x; });
+  worker.join();
+  std::jthread observer(ReadScalar, x);
+} // ok
+void SameObject()
+{
+  std::jthread worker([] { ++counter.x; });
+  ++counter.x;
+} // CC010

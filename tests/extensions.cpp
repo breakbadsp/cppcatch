@@ -481,3 +481,143 @@ int WrappedFarOutside()
   --index;
   return data[index];
 } // CC009
+const char *ArrayReturn()
+{
+  const char *values[] = {"first"};
+  return values[0];
+} // partial:array element initialization
+void PointerElements()
+{
+  auto **table = new int *[2];
+  table[0] = new int;
+  delete table[0];
+  delete[] table;
+} // ok
+void DoubleElement()
+{
+  auto **table = new int *[2];
+  table[1] = new int;
+  delete table[1];
+  delete table[1];
+  delete[] table;
+} // CC003
+struct Entry
+{
+  int *ptr;
+};
+void RecordElements()
+{
+  Entry rows[2];
+  rows[0].ptr = new int;
+  rows[1].ptr = new int;
+  delete rows[0].ptr;
+  delete rows[1].ptr;
+} // ok
+void OwnerElements()
+{
+  std::unique_ptr<int> values[1];
+  values[0] = std::make_unique<int>(1);
+} // ok
+int DeadElement()
+{
+  int *r;
+  {
+    std::unique_ptr<int> values[1];
+    values[0] = std::make_unique<int>(1);
+    r = values[0].get();
+  }
+  return *r;
+} // CC001
+Entry MakeEntry()
+{
+  return Entry{new int(1)};
+} // partial:record returned by value
+Entry CopyEntry()
+{
+  Entry e{new int(1)};
+  return e;
+} // partial:record returned by value
+void HeapWrapper()
+{
+  auto w = std::make_unique<Wrapper>(new int(42));
+} // partial:opaque call
+struct CleanupBox
+{
+  int *p;
+  ~CleanupBox()
+  {
+    delete p;
+  } // ok
+};
+void HeapCleanup()
+{
+  auto *b = new CleanupBox{new int};
+  delete b;
+} // partial:heap destructor
+int *published;
+void ReplacePublished()
+{
+  published = new int(2);
+} // ok
+int GlobalRefresh()
+{
+  published = new int(1);
+  delete published;
+  ReplacePublished();
+  return *published;
+} // ok
+void ReleasePublished()
+{
+  delete published;
+} // ok
+int GlobalStale()
+{
+  published = new int;
+  ReleasePublished();
+  return *published;
+} // CC001
+void RegisterAddress(int **);
+void RefreshAddress();
+int ExternalRefresh()
+{
+  int *p = nullptr;
+  RegisterAddress(&p);
+  p = new int;
+  delete p;
+  RefreshAddress();
+  return *p;
+} // partial:opaque call
+void Invert()
+{
+  auto p = new int;
+  int m = ~0;
+  if (m)
+  {
+    delete p;
+  }
+} // ok
+void WrapSubtract()
+{
+  auto p = new int;
+  unsigned n = 0;
+  if (n - 1 > 5)
+  {
+    delete p;
+  }
+} // ok
+void WrapAdd()
+{
+  unsigned n = 0xffffffffu;
+  int values[2]{};
+  values[n + 1] = 3;
+} // ok
+void AdoptedCleanup()
+{
+  std::unique_ptr<CleanupBox> holder(new CleanupBox{new int(3)});
+} // partial:heap destructor
+void InitializedTable()
+{
+  auto **table = new int *[1]{new int};
+  delete table[0];
+  delete[] table;
+} // partial:array element initialization

@@ -406,3 +406,23 @@ void ShiftedSwitch(int key)
     delete p;
   }
 } // ok
+void CopyTerminator()
+{
+  char source[] = "abc";
+  char dest[4]{};
+  const auto n = std::strlen(source);
+  for (std::size_t i = 0; i < n + 1; ++i)
+  {
+    dest[i] = source[i];
+  }
+} // ok
+void ShortCopy()
+{
+  char source[] = "abc";
+  char dest[3]{};
+  const auto n = std::strlen(source);
+  for (std::size_t i = 0; i < n + 1; ++i)
+  {
+    dest[i] = source[i];
+  }
+} // CC009
