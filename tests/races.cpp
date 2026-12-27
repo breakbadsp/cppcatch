@@ -1311,7 +1311,7 @@ void SharedCopyRace()
   std::jthread worker([&] { ++alias->done; });
   ++state->done;
 } // CC010
-void SeparateFields()
+void SeparateManagedFields()
 {
   auto state = std::make_shared<Progress>();
   auto alias = state;
