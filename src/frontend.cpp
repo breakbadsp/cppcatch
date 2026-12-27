@@ -104,7 +104,7 @@ Family Deleter(QualType p_type)
   }
   return Family::Scalar;
 }
-ExprPtr Strip(ExprPtr p_expr, bool p_keep_integer_cast = false)
+ExprPtr Strip(ExprPtr p_expr, bool p_keep_integer_cast = false, bool p_keep_temporary = false)
 {
   for (int i = 0; p_expr && i < 64; ++i)
   {
@@ -129,6 +129,10 @@ ExprPtr Strip(ExprPtr p_expr, bool p_keep_integer_cast = false)
     }
     else if (const auto *temp = dyn_cast<MaterializeTemporaryExpr>(p_expr))
     {
+      if (p_keep_temporary)
+      {
+        break;
+      }
       p_expr = temp->getSubExpr();
     }
     else if (const auto *bind = dyn_cast<CXXBindTemporaryExpr>(p_expr))
@@ -313,6 +317,7 @@ private:
   [[nodiscard]] std::optional<int> Literal(ExprPtr p_expr) const;
   Slot ExprSlot(ExprPtr p_expr, bool p_bind = false, bool p_write = false);
   Slot PointerSlot(ExprPtr p_expr);
+  Slot ScalarReference(ExprPtr p_expr);
   void Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoType *p_prototype,
                 unsigned p_index, bool p_visible = false);
   Slot LowerCall(const CallExpr &p_call, bool p_bind, bool p_write);
@@ -1047,7 +1052,8 @@ void Lower::Declare(const VarDecl &p_decl)
   else if (type->isReferenceType() && init)
   {
     const auto start = temps_.size();
-    const auto source = kind == Kind::Raw && !type.getNonReferenceType().isConstQualified()
+    const auto source = type.getNonReferenceType()->isArithmeticType() ? ScalarReference(init)
+                        : kind == Kind::Raw && !type.getNonReferenceType().isConstQualified()
                             ? PointerSlot(init)
                             : ExprSlot(init, kind == Kind::Plain);
     if (IsOwner(kind) || kind == Kind::Weak || kind == Kind::Vector || kind == Kind::Raw ||
@@ -1765,6 +1771,12 @@ Slot Lower::Binary(const BinaryOperator &p_expr, bool p_bind)
       auto &op = Emit(Op::Store, at, 0, base, right);
       op.bytes_ = width;
       op.extent_ = position;
+      if (p_bind)
+      {
+        const auto address = Fresh();
+        Emit(Op::Offset, at, address, base, position).bytes_ = width;
+        return address;
+      }
       return right;
     }
     const auto *indirect = dyn_cast<UnaryOperator>(Strip(lhs));
@@ -2095,7 +2107,11 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
     }
     if (!p_bind && references_.contains(slot))
     {
-      Emit(Op::Use, at, 0, slot);
+      auto &use = Emit(Op::Use, at, 0, slot);
+      if (expr->getType()->isArithmeticType())
+      {
+        use.bytes_ = Bytes(expr->getType());
+      }
       if (!p_write && expr->getType()->isScalarType() && !expr->getType()->isPointerType())
       {
         return Read(slot, at, expr->getType());
@@ -2429,12 +2445,14 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind, bool p_write)
       Emit(Op::FieldAddress, at, address, 0, slot);
       return address;
     }
+    const bool bind =
+        (p_bind || p_write) && cond->isGLValue() && expr->getType()->isArithmeticType();
     const auto out = Temp(kind);
     const auto no = Jump(Op::Branch, at, ExprSlot(cond->getCond()));
-    Assign(out, ExprSlot(cond->getTrueExpr()), cond->getTrueExpr(), kind, at);
+    Assign(out, ExprSlot(cond->getTrueExpr(), bind), cond->getTrueExpr(), kind, at);
     const auto done = Jump(Op::Jump, at);
     Patch(no);
-    Assign(out, ExprSlot(cond->getFalseExpr()), cond->getFalseExpr(), kind, at);
+    Assign(out, ExprSlot(cond->getFalseExpr(), bind), cond->getFalseExpr(), kind, at);
     Patch(done);
     return out;
   }
@@ -2682,6 +2700,23 @@ Slot Lower::PointerSlot(ExprPtr p_expr)
   }
   return ExprSlot(p_expr);
 }
+Slot Lower::ScalarReference(ExprPtr p_expr)
+{
+  // A cast to a value can materialize a separate object even when the
+  // underlying expression is an lvalue of the same arithmetic type.
+  const auto *source = Strip(p_expr, true, true);
+  if (source->isGLValue() && !isa<MaterializeTemporaryExpr>(source))
+  {
+    return ExprSlot(p_expr, true);
+  }
+  const auto at = p_expr->getExprLoc();
+  const auto input = ExprSlot(p_expr);
+  const auto snapshot = Fresh();
+  Emit(Op::Copy, at, snapshot, input);
+  const auto address = Local(at, Family::Stack, true, Bytes(p_expr->getType()));
+  Emit(Op::Bind, at, 0, address, snapshot);
+  return address;
+}
 bool ConstScalarReference(QualType p_type)
 {
   return !p_type.isNull() && p_type->isReferenceType() &&
@@ -2696,20 +2731,7 @@ void Lower::Argument(CallArguments &p_args, ExprPtr p_arg, const FunctionProtoTy
                         : QualType{};
   if (p_visible && ConstScalarReference(type))
   {
-    // The callee can invalidate a referenced element before its first read.
-    // Only a materialized value gets separate temporary storage.
-    if (Strip(p_arg, true)->isGLValue())
-    {
-      p_args.slots_.push_back(ExprSlot(p_arg, true));
-    }
-    else
-    {
-      const auto at = p_arg->getExprLoc();
-      const auto value = ExprSlot(p_arg);
-      const auto address = Local(at, Family::Stack, true, Bytes(type.getNonReferenceType()));
-      Emit(Op::Bind, at, 0, address, value);
-      p_args.slots_.push_back(address);
-    }
+    p_args.slots_.push_back(ScalarReference(p_arg));
     return;
   }
   const bool writable =

@@ -100,6 +100,11 @@ int LocalReferenceParameter()
   int local = 2;
   return ReadAfterAppend(values, local);
 }
+int CastReferenceParameter()
+{
+  std::vector<int> values{1};
+  return ReadAfterAppend(values, static_cast<int>(values.front()));
+}
 """)
     report = json.loads(run("--json", source, "--", "-std=c++20", expected=1).stdout)
     bug, = report["findings"]
@@ -109,7 +114,7 @@ int LocalReferenceParameter()
     assert {f["name"]: f["status"] for f in report["functions"]} == {
         "ReadAfterAppend": "skipped", "StaleReferenceParameter": "complete",
         "StableReferenceParameter": "complete", "TemporaryReferenceParameter": "complete",
-        "LocalReferenceParameter": "complete"}, report
+        "LocalReferenceParameter": "complete", "CastReferenceParameter": "complete"}, report
 
 
 def check_return_trace(directory):

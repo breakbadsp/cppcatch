@@ -2898,3 +2898,30 @@ int LargeNonzeroFill()
   std::vector<int> values(100, 7);
   return values.back();
 } // skipped:large vector fill
+int IndexedAssignmentReference()
+{
+  std::vector<int> values{1};
+  int &first = (values.data()[0] = 2);
+  values.push_back(3);
+  return first;
+} // CC001
+int CastElementCopy()
+{
+  std::vector<int> values{1};
+  const int &copy = static_cast<int>(values.front());
+  values.push_back(2);
+  return copy;
+} // ok
+int SelectedElementReference()
+{
+  std::vector<int> values{1};
+  int &selected = true ? values.front() : values.back();
+  values.push_back(2);
+  return selected;
+} // CC001
+int ReadBoundElement()
+{
+  std::vector<int> values{1};
+  const int &past = values.data()[1];
+  return past;
+} // CC009
