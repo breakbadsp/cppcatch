@@ -473,3 +473,11 @@ int ForwardedOwner()
   ForwardOwner(owner).reset();
   return *p;
 } // CC001
+// The far access can skip the sanitizer redzone entirely.
+int WrappedFarOutside()
+{
+  int data[4]{};
+  unsigned char index = 0;
+  --index;
+  return data[index];
+} // CC009

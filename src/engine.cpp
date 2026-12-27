@@ -59,6 +59,7 @@ struct State
   int next_group_{1};
   int next_predicate_{1};
   bool stop_{};
+  bool unnamed_enum_{};
 };
 bool Owner(Kind p_kind)
 {
@@ -490,7 +491,10 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     {
       continue;
     }
-    ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i));
+    if (!p_state.unnamed_enum_)
+    {
+      ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i));
+    }
   }
 }
 void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
@@ -521,10 +525,14 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
   State other = p_state;
   other.frames_.back().pc_ = p_op.number_;
   other.conditions_[key] = value.inverted_;
+  if (value.case_source_ && value.inverted_)
+  {
+    other.conditions_[value.case_source_] = true;
+  }
   other.guards_.push_back({p_op.at_, "condition is false"});
   Queue(std::move(other));
   p_state.conditions_[key] = !value.inverted_;
-  if (value.case_source_)
+  if (value.case_source_ && !value.inverted_)
   {
     p_state.conditions_[value.case_source_] = true;
   }
@@ -579,6 +587,19 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       {
         report_.skipped_ = true;
       }
+    }
+    break;
+  }
+  case Op::Clobber:
+  {
+    if (p_op.extent_ && slots[frame.slots_[p_op.extent_]].integer_ == 0)
+    {
+      break;
+    }
+    const auto binding = a.member_ ? a.member_ : p_state.memory_[a.target_].binding_;
+    if (binding && !slots[binding].owns_)
+    {
+      slots[binding] = {};
     }
     break;
   }
@@ -671,6 +692,84 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     else
     {
       slots[out] = (p_op.text_ == "unsigned" && *a.integer_ < 0) ? Value{} : a;
+    }
+    break;
+  }
+  case Op::Compound:
+  {
+    const auto b = slots[right].integer_;
+    const auto &op = p_op.text_;
+    slots[out] = {};
+    if (!b || *b < INT32_MIN || *b > INT32_MAX)
+    {
+      if (p_op.kind_ == Kind::Raw)
+      {
+        Gap("symbolic offset");
+        Escape(p_state, a, false);
+      }
+      break;
+    }
+    if (p_op.kind_ == Kind::Raw)
+    {
+      const auto delta = *b * p_op.bytes_ * (op == "+=" ? 1 : -1);
+      std::int64_t offset{};
+      if (p_op.bytes_ && !__builtin_add_overflow(a.offset_, delta, &offset))
+      {
+        slots[out] = a;
+        slots[out].offset_ = offset;
+      }
+      else
+      {
+        Gap("symbolic offset");
+        Escape(p_state, a, false);
+      }
+      break;
+    }
+    if (!a.integer_ || *a.integer_ < INT32_MIN || *a.integer_ > INT32_MAX)
+    {
+      break;
+    }
+    const auto n = *a.integer_;
+    auto &result = slots[out].integer_;
+    if (op == "+=")
+    {
+      result = n + *b;
+    }
+    else if (op == "-=")
+    {
+      result = n - *b;
+    }
+    else if (op == "*=")
+    {
+      result = n * *b;
+    }
+    else if (op == "&=")
+    {
+      result = n & *b;
+    }
+    else if (op == "|=")
+    {
+      result = n | *b;
+    }
+    else if (op == "^=")
+    {
+      result = n ^ *b;
+    }
+    else if (op == "%=" && *b)
+    {
+      result = n % *b;
+    }
+    else if (op == "/=" && *b)
+    {
+      result = n / *b;
+    }
+    else if (op == ">>=" && n >= 0 && *b >= 0 && *b < 32)
+    {
+      result = n >> *b;
+    }
+    else if (op == "<<=" && n >= 0 && *b >= 0 && *b < 32)
+    {
+      result = n << *b;
     }
     break;
   }
@@ -821,6 +920,18 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       Escape(p_state, slots[frame.slots_[arg]], true);
     }
+    for (const auto arg : p_op.mutable_scalars_)
+    {
+      auto &slot = slots[frame.slots_[arg]];
+      if (slot.target_ || slot.member_)
+      {
+        Escape(p_state, slot, true);
+      }
+      else
+      {
+        slot = {};
+      }
+    }
     slots[out] = Value{.predicate_ = p_state.next_predicate_++};
     break;
   case Op::Branch:
@@ -846,8 +957,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
                                                                      : *integer >= n;
       slots[out] = Value{.integer_ = test};
     }
-    else if (p_op.text_ == "case")
+    else if (p_op.text_ == "case" ||
+             ((p_op.text_ == "==" || p_op.text_ == "!=") && p_op.number_ != 0 && !a.inverted_))
     {
+      const bool negate = p_op.text_ == "!=";
       if (!slots[source].predicate_)
       {
         slots[source].predicate_ = p_state.next_predicate_++;
@@ -861,7 +974,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       if (p_state.conditions_.contains(predicate) &&
           p_state.conditions_.at(predicate) == a.inverted_)
       {
-        slots[out] = Value{.integer_ = 0};
+        slots[out] = Value{.integer_ = negate};
         break;
       }
       bool matched = false;
@@ -870,7 +983,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       {
         if (p_state.conditions_.contains(it->second) && p_state.conditions_.at(it->second))
         {
-          slots[out] = Value{.integer_ = it->first.second == p_op.number_};
+          slots[out] = Value{.integer_ = (it->first.second == p_op.number_) != negate};
           matched = true;
           break;
         }
@@ -884,7 +997,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
       {
         key = p_state.next_predicate_++;
       }
-      slots[out] = Value{.predicate_ = key, .case_source_ = predicate};
+      slots[out] = Value{.predicate_ = key, .inverted_ = negate, .case_source_ = predicate};
     }
     else if (p_op.number_ == 0 && (p_op.text_ == "==" || p_op.text_ == "!="))
     {
@@ -907,12 +1020,50 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       slots[out] = Value{.integer_ = *a.integer_ + p_op.number_};
     }
+    else if (a.predicate_ && !a.inverted_)
+    {
+      // Transfer previously tested equalities through a constant translation.
+      const auto key = p_state.next_predicate_++;
+      slots[out] = Value{.predicate_ = key};
+      for (auto it = p_state.cases_.lower_bound({a.predicate_, INT32_MIN});
+           it != p_state.cases_.end() && it->first.first == a.predicate_; ++it)
+      {
+        int translated{};
+        if (__builtin_add_overflow(it->first.second, p_op.number_, &translated) ||
+            !p_state.conditions_.contains(it->second))
+        {
+          continue;
+        }
+        if (p_state.conditions_.at(it->second))
+        {
+          slots[out] = Value{.integer_ = translated};
+          break;
+        }
+        if (!translated)
+        {
+          p_state.conditions_[key] = true;
+        }
+        else
+        {
+          p_state.cases_[{key, translated}] = it->second;
+        }
+      }
+    }
     else
     {
       slots[out] = {};
     }
     break;
   case Op::Gap:
+    if (p_op.text_ == "unnamed enum value")
+    {
+      if (!a.integer_)
+      {
+        p_state.unnamed_enum_ = true;
+        Gap(p_op.text_);
+      }
+      break;
+    }
     Gap(p_op.text_);
     if (p_op.number_)
     {
@@ -958,8 +1109,9 @@ Report Engine::Run(int p_entry)
     findings.clear();
   }
   // Scalar arguments expose no allocation. Other gaps may hide a transfer.
-  if (std::ranges::any_of(report_.gaps_,
-                          [](const auto &p_gap) { return p_gap != "external scalar call"; }))
+  if (std::ranges::any_of(
+          report_.gaps_, [](const auto &p_gap)
+          { return p_gap != "external scalar call" && p_gap != "unnamed enum value"; }))
   {
     std::erase_if(findings, [](const auto &p_f) { return p_f.rule_ == 6; });
   }

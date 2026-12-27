@@ -73,7 +73,9 @@ enum class Op
   Terminate,
   StackAllocate,
   Multiply,
-  Convert
+  Convert,
+  Compound,
+  Clobber
 };
 struct Instruction
 {
@@ -87,6 +89,7 @@ struct Instruction
   Family family_{};
   std::string text_{};
   std::vector<Slot> args_{};
+  std::vector<Slot> mutable_scalars_{};
 };
 struct Parameter
 {

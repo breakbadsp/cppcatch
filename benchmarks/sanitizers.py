@@ -21,6 +21,8 @@ def check(group, sanitizer, rule, signature, compiler, binary, directory):
     source = directory / (group + ".cpp")
     program = directory / group
     driver = ['#include <cstdlib>', f'#include "{case.source}"']
+    if group == "bounds":
+        driver.append("void SetIndex(int &i) { i = 0; }")
     if group == "races":
         driver.append("void UnknownSync() {}")
     driver.append("int main(int argc, char **argv) { switch (std::atoi(argv[1])) {")

@@ -216,6 +216,7 @@ private:
   void LoopBody(StmtPtr p_stmt, ExprPtr p_test, ExprPtr p_inc, bool p_post,
                 StmtPtr p_decl = nullptr);
   void Declare(const VarDecl &p_decl);
+  void Convert(Slot p_out, Slot p_in, QualType p_type, SourceLocation p_at);
   [[nodiscard]] std::optional<int> Literal(ExprPtr p_expr) const;
   Slot ExprSlot(ExprPtr p_expr, bool p_bind = false);
   Slot LowerCall(const CallExpr &p_call, bool p_bind);
@@ -257,8 +258,8 @@ Instruction &Lower::Emit(Op p_op, SourceLocation p_at, Slot p_out, Slot p_a, Slo
       "opaque",   "call",       "branch",        "jump",           "return",      "test",
       "add",      "end-object", "gap",           "field",          "copy-fields", "bind",
       "store",    "load",       "field-address", "indirect-owner", "terminate",   "stack-allocate",
-      "multiply", "convert"};
-  static_assert(std::size(kNames) == std::to_underlying(Op::Convert) + 1);
+      "multiply", "convert",    "compound",      "clobber"};
+  static_assert(std::size(kNames) == std::to_underlying(Op::Clobber) + 1);
   auto &item = fn_->code_.emplace_back();
   item.op_ = p_op;
   item.at_ = At(p_at);
@@ -840,6 +841,12 @@ void Lower::Switch(const SwitchStmt &p_switch)
       return Gap(at, "nested case label");
     }
   }
+  if (!fallback && p_switch.isAllEnumCasesCovered())
+  {
+    // A fixed underlying type can hold an unnamed value. Keep exploring that
+    // arm, but do not infer a leak solely from assuming such an input.
+    Emit(Op::Gap, at, 0, value).text_ = "unnamed enum value";
+  }
   const auto other = Jump(Op::Jump, at);
   if (fallback)
   {
@@ -1037,6 +1044,14 @@ std::optional<int> Lower::Literal(ExprPtr p_expr) const
   }
   return static_cast<int>(value->getExtValue());
 }
+void Lower::Convert(Slot p_out, Slot p_in, QualType p_type, SourceLocation p_at)
+{
+  auto &op = Emit(Op::Convert, p_at, p_out, p_in);
+  op.number_ = static_cast<int>(context_->getIntWidth(p_type));
+  op.text_ = p_type->isBooleanType()                      ? "bool"
+             : p_type->isSignedIntegerOrEnumerationType() ? "signed"
+                                                          : "unsigned";
+}
 Slot Lower::Binary(const BinaryOperator &p_expr)
 {
   const auto at = p_expr.getOperatorLoc();
@@ -1059,6 +1074,29 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
     Emit(Op::Copy, at, out, right);
     Patch(done < 0 ? no : done);
     return out;
+  }
+  if (p_expr.isCompoundAssignmentOp())
+  {
+    const auto right = ExprSlot(rhs);
+    const auto left = ExprSlot(lhs);
+    if (!isa<DeclRefExpr, MemberExpr>(Strip(lhs)) || references_.contains(left))
+    {
+      Emit(Op::Clobber, at, 0, left);
+      Gap(at, "indirect compound assignment", false);
+      return Unknown(at);
+    }
+    auto &op = Emit(Op::Compound, at, left, left, right);
+    op.text_ = p_expr.getOpcodeStr().str();
+    if (lhs->getType()->isPointerType())
+    {
+      op.bytes_ = Bytes(lhs->getType()->getPointeeType());
+      op.kind_ = Kind::Raw;
+    }
+    else if (lhs->getType()->isIntegerType())
+    {
+      Convert(left, left, lhs->getType(), at);
+    }
+    return left;
   }
   if (opcode == BO_Assign)
   {
@@ -1189,11 +1227,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
       return input;
     }
     const auto out = Fresh();
-    auto &op = Emit(Op::Convert, at, out, input);
-    op.number_ = static_cast<int>(bits);
-    op.text_ = type->isBooleanType()                      ? "bool"
-               : type->isSignedIntegerOrEnumerationType() ? "signed"
-                                                          : "unsigned";
+    Convert(out, input, type, at);
     return out;
   }
   if (const auto *trait = dyn_cast<UnaryExprOrTypeTraitExpr>(expr);
@@ -1370,7 +1404,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
         Emit(Op::Load, at, loaded, value);
         return loaded;
       }
-      return Use(value, at, p_bind, Bytes(unary->getType()));
+      return Use(value, at, p_bind || unary->getType()->isArrayType(), Bytes(unary->getType()));
     }
     if (opcode == UO_LNot)
     {
@@ -1393,6 +1427,10 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
         op.bytes_ = Bytes(unary->getType()->getPointeeType());
       }
       op.number_ = unary->isIncrementOp() ? 1 : -1;
+      if (unary->getType()->isIntegerType())
+      {
+        Convert(value, value, unary->getType(), at);
+      }
       return result;
     }
     return value;
@@ -1405,7 +1443,7 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
   {
     auto base = ExprSlot(index->getBase());
     const auto position = ExprSlot(index->getIdx());
-    if (p_bind)
+    if (p_bind || index->getType()->isArrayType())
     {
       if (const auto num = Literal(index->getIdx()))
       {
@@ -1420,7 +1458,8 @@ Slot Lower::ExprSlot(ExprPtr p_expr, bool p_bind)
         Gap(at, "symbolic element address");
       }
     }
-    return Use(base, at, p_bind, Bytes(index->getType()), position);
+    return Use(base, at, p_bind || index->getType()->isArrayType(), Bytes(index->getType()),
+               position);
   }
   if (const auto *field = dyn_cast<MemberExpr>(expr))
   {
@@ -1682,6 +1721,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
     {
       Emit(Op::Use, at, 0, first);
       Emit(Op::Use, at, 0, second);
+      Emit(Op::Clobber, at, 0, first);
       return first;
     }
     if ((name == "memcpy" || name == "memmove" || name == "memset") && args.size() == 3)
@@ -1691,6 +1731,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       {
         Emit(Op::Use, at, 0, second).extent_ = args[2];
       }
+      Emit(Op::Clobber, at, 0, first).extent_ = args[2];
       return first;
     }
     if (name == "free")
@@ -1881,6 +1922,20 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
   }
   auto &op = Emit(visible ? Op::Call : Op::Opaque, at, out);
   op.number_ = visible ? Id(*callee) : 0;
+  if (callee)
+  {
+    const unsigned offset =
+        isa<CXXOperatorCallExpr>(p_call) && method && !method->isStatic() ? 1 : 0;
+    for (unsigned i = 0; i < callee->getNumParams() && i + offset < args.size(); ++i)
+    {
+      const auto type = callee->getParamDecl(i)->getType();
+      if (type->isReferenceType() && type.getNonReferenceType()->isArithmeticType() &&
+          !type.getNonReferenceType().isConstQualified())
+      {
+        op.mutable_scalars_.push_back(args[i + offset]);
+      }
+    }
+  }
   op.args_ = std::move(args);
   return CallResult(out, p_call, p_bind);
 }

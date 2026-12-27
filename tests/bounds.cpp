@@ -235,3 +235,174 @@ void NarrowedOutside()
   char values[2]{};
   values[count] = 1;
 } // CC009
+int CompoundIndex()
+{
+  int data[4]{};
+  int i = 10;
+  i -= 8;
+  return data[i];
+} // ok
+int CompoundOutside()
+{
+  int data[4]{};
+  int i = 3;
+  i += 1;
+  return data[i];
+} // CC009
+int MaskIndex()
+{
+  int data[4]{};
+  int i = 5;
+  i &= 3;
+  return data[i];
+} // ok
+int CompoundOps()
+{
+  int data[4]{};
+  int i = 50;
+  i %= 36;
+  i /= 2;
+  i >>= 1;
+  i ^= 2;
+  return data[i];
+} // ok
+void AdjustedPointer()
+{
+  char data[8]{};
+  auto *p = data + 8;
+  p -= 4;
+  std::memset(p, 0, 4);
+} // ok
+void AdjustedOutside()
+{
+  char data[8]{};
+  auto *p = data + 8;
+  p -= 3;
+  std::memset(p, 0, 4);
+} // CC009
+int WrappedIndex()
+{
+  int data[4]{};
+  unsigned char index = 255;
+  ++index;
+  return data[index];
+} // ok
+int WrappedOutside()
+{
+  int data[255]{};
+  unsigned char index = 0;
+  --index;
+  return data[index];
+} // CC009
+void SetIndex(int &);
+int RewrittenIndex()
+{
+  int data[4]{};
+  int i = 10;
+  SetIndex(i);
+  return data[i];
+} // partial:opaque call
+int ClearedIndex()
+{
+  int data[4]{};
+  int i = 10;
+  std::memset(&i, 0, sizeof i);
+  return data[i];
+} // ok
+int CopiedIndex()
+{
+  int data[4]{};
+  int i = 10;
+  int j = 0;
+  std::memcpy(&i, &j, sizeof i);
+  return data[i];
+} // ok
+int EmptyCopy()
+{
+  int data[4]{};
+  int i = 4;
+  std::memset(&i, 0, 0);
+  return data[i];
+} // CC009
+int RowOffset()
+{
+  int data[2][3]{};
+  return data[1][5];
+} // CC009
+int RowEnd()
+{
+  int data[2][3]{};
+  return data[1][2];
+} // ok
+void ExhaustiveChoice(Choice choice)
+{
+  auto *p = new int;
+  switch (choice)
+  {
+  case Choice::keep:
+    delete p;
+    break;
+  case Choice::release:
+    delete p;
+    break;
+  }
+} // partial:unnamed enum value
+void MissingChoice(Choice choice)
+{
+  auto *p = new int;
+  switch (choice)
+  {
+  case Choice::keep:
+    delete p;
+    break;
+  }
+} // CC006
+void SwitchAndIf(int key)
+{
+  auto *p = new int;
+  switch (key)
+  {
+  case 1:
+    delete p;
+    break;
+  }
+  if (key != 1)
+  {
+    delete p;
+  }
+} // ok
+void RepeatedRelease(int key)
+{
+  auto *p = new int;
+  switch (key)
+  {
+  case 1:
+    delete p;
+    break;
+  default:
+    delete p;
+    return;
+  }
+  if (key == 1)
+  {
+    delete p;
+  }
+} // CC003
+void ShiftedSwitch(int key)
+{
+  auto *p = new int;
+  switch (key)
+  {
+  case 1:
+    delete p;
+    p = nullptr;
+  }
+  key = key + 1;
+  switch (key)
+  {
+  case 2:
+    break;
+  default:
+    delete p;
+  }
+} // ok
