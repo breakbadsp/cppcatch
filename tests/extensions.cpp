@@ -410,7 +410,7 @@ int BugAfterGet(Reader *box)
   delete p;
   int v = box->Get();
   return *p + v;
-} // partial:unknown receiver+CC001
+} // CC001
 int SequencedClosure()
 {
   auto p = std::make_unique<int>(5);
@@ -485,7 +485,7 @@ const char *ArrayReturn()
 {
   const char *values[] = {"first"};
   return values[0];
-} // partial:array element initialization
+} // ok
 void PointerElements()
 {
   auto **table = new int *[2];
@@ -620,7 +620,7 @@ void InitializedTable()
   auto **table = new int *[1]{new int};
   delete table[0];
   delete[] table;
-} // partial:array element initialization
+} // ok
 int CopyLiveElement()
 {
   Entry rows[2];
@@ -693,7 +693,9 @@ int ReadIndirect()
   auto **t = new int *[2];
   t[1] = new int;
   delete t[1];
-  return **(t + 1);
+  const int value = **(t + 1);
+  delete[] t;
+  return value;
 } // CC001
 int ReplaceBytes(int *p)
 {
@@ -771,7 +773,9 @@ int CopyStalePointer()
   auto *p = new int;
   std::memcpy(t, &p, sizeof p);
   delete p;
-  return *t[0];
+  const int value = *t[0];
+  delete[] t;
+  return value;
 } // CC001
 int CopyBesideDeadPointer(int *p)
 {
@@ -780,7 +784,9 @@ int CopyBesideDeadPointer(int *p)
   t[1] = nullptr;
   delete t[0];
   std::memmove(t + 1, &p, sizeof p);
-  return *t[0];
+  const int value = *t[0];
+  delete[] t;
+  return value;
 } // CC001
 int EmptyWrite(int *p)
 {
@@ -788,7 +794,9 @@ int EmptyWrite(int *p)
   t[0] = new int;
   delete t[0];
   std::memcpy(t, &p, 0);
-  return *t[0];
+  const int value = *t[0];
+  delete[] t;
+  return value;
 } // CC001
 void CopyThroughPointer()
 {
@@ -814,6 +822,15 @@ int UnknownLengthGuard()
   char source[] = "abc";
   char dest[2]{};
   source[1] = 0;
+  if (std::strlen(source) > 2)
+  {
+    return dest[2];
+  }
+  return 0;
+} // ok
+int UnknownSourceGuard(const char *source)
+{
+  char dest[2]{};
   if (std::strlen(source) > 2)
   {
     return dest[2];
@@ -1074,3 +1091,320 @@ void UnknownPointerSlot(int **p_address)
   slot = nullptr;
   delete value;
 } // partial:indirect load+CC003
+struct Inner
+{
+  int id;
+  char name[8];
+  int *ref;
+};
+struct Outer
+{
+  int id;
+  Inner inner;
+  int *ptr;
+  char tail[1];
+};
+void MemberTextTooLong(Outer *o)
+{
+  std::strcpy(o->inner.name, "abcdefgh");
+} // CC009
+void MemberTextFits(Outer *o)
+{
+  std::strcpy(o->inner.name, "abcdefg");
+} // ok
+void TrailingStorage(Outer *o)
+{
+  std::strcpy(o->tail, "longer than one");
+} // ok
+void UseParameterAfterDelete(Outer *o)
+{
+  delete o;
+  o->id = 1;
+} // CC001
+void ReplaceParameterMember(Outer *o)
+{
+  delete o->ptr;
+  o->ptr = nullptr;
+  delete o->ptr;
+} // ok
+void ReleaseThroughCopy(Outer *o)
+{
+  Outer *copy = o;
+  std::free(o);
+  std::free(copy);
+} // CC003
+void AssignedRecord()
+{
+  Outer a{}, b{};
+  a.ptr = new int(1);
+  b = a;
+  delete b.ptr;
+  *a.ptr = 2;
+} // CC001
+void SeparateNestedMembers(Outer *o)
+{
+  delete o->inner.ref;
+  o->ptr = new int(1);
+  *o->ptr = 2;
+} // ok
+struct Entity
+{
+  Entity *next;
+  int value;
+};
+void ReleaseList(Entity *e)
+{
+  while (e)
+  {
+    Entity *next = e->next;
+    delete e;
+    e = next;
+  }
+} // partial:loop unrolling
+void ReleaseListBeforeNext(Entity *e)
+{
+  while (e)
+  {
+    delete e;
+    e = e->next;
+  }
+} // partial:loop unrolling+CC001
+void ExpiredThenReleased()
+{
+  int *p = nullptr;
+  {
+    int local = 1;
+    p = &local;
+  }
+  delete p;
+} // CC004
+void RebuildInPlace()
+{
+  alignas(Entity) char storage[2 * sizeof(Entity)];
+  auto *first = new (storage) Entity;
+  auto *second = new (storage + sizeof(Entity)) Entity;
+  first->~Entity();
+  second->value = 1;
+  first = new (storage) Entity;
+  first->value = 2;
+} // ok
+int ReadDestroyedInPlace()
+{
+  alignas(Entity) char storage[sizeof(Entity)];
+  auto *entity = new (storage) Entity{nullptr, 1};
+  entity->~Entity();
+  return entity->value;
+} // CC001
+void DeletePlaced()
+{
+  alignas(Entity) char storage[sizeof(Entity)];
+  auto *entity = new (storage) Entity;
+  delete entity;
+} // CC004
+void RawStorage()
+{
+  void *storage = ::operator new(sizeof(Entity));
+  auto *entity = new (storage) Entity;
+  entity->~Entity();
+  ::operator delete(storage);
+} // ok
+void Report(const char *);
+bool Ready();
+void LeakBesideCall()
+{
+  auto *p = new int(1);
+  Report("done");
+} // partial:opaque call+CC006
+void LeakOnEarlyReturn()
+{
+  auto *p = new int(1);
+  if (!Ready())
+  {
+    return;
+  }
+  delete p;
+} // partial:opaque call+CC006
+void MatchingAnswers()
+{
+  int *p = nullptr;
+  if (Ready())
+  {
+    p = new int(1);
+  }
+  Report("between");
+  if (Ready())
+  {
+    delete p;
+  }
+} // partial:opaque call
+int mode;
+void MatchingGlobal()
+{
+  int *p = nullptr;
+  if (mode > 2)
+  {
+    p = new int(1);
+  }
+  Report("between");
+  if (mode > 2)
+  {
+    delete p;
+  }
+} // partial:opaque call
+void PassReleased()
+{
+  auto *text = new char[4]{};
+  delete[] text;
+  Report(text);
+} // partial:opaque call+CC001
+void Track(const void *);
+void PassReleasedKey()
+{
+  auto *text = new char[4]{};
+  delete[] text;
+  Track(text);
+} // partial:opaque call
+void LocalThrow()
+{
+  try
+  {
+    auto *p = new int(1);
+    throw 7;
+    delete p;
+  }
+  catch (const char *)
+  {
+  }
+  catch (int code)
+  {
+    code = 0;
+  }
+} // CC006
+void LocalThrowReleased()
+{
+  int *p = nullptr;
+  try
+  {
+    p = new int(1);
+    throw 7;
+  }
+  catch (int)
+  {
+    delete p;
+  }
+} // ok
+void InlineOrHeap()
+{
+  char local[8];
+  char *target = local;
+  if (Ready())
+  {
+    target = new char[16];
+  }
+  if (target != local)
+  {
+    delete[] target;
+  }
+} // partial:opaque call
+void ReadFlagTwice(int *flags)
+{
+  int a[2]{};
+  if (flags[0] == 1 && flags[0] != 1)
+  {
+    a[2] = 1;
+  }
+} // ok
+int KnownElements()
+{
+  int values[3] = {4, 5, 6};
+  int a[4]{};
+  values[1] = 3;
+  return a[values[1]];
+} // ok
+int KnownElementOutside()
+{
+  int values[3] = {3, 4, 5};
+  int a[4]{};
+  return a[values[1]];
+} // CC009
+struct Seat
+{
+  int row, number;
+};
+struct Ticket
+{
+  int *seat;
+  char code[4];
+};
+struct Pair
+{
+  int *ends[2];
+};
+int SeatPastEnd()
+{
+  Seat seats[2] = {{1, 2}, {3, 4}};
+  if (seats[1].number == 4)
+  {
+    return seats[2].row;
+  }
+  return 0;
+} // CC009
+int SeatNeverPastEnd()
+{
+  Seat seats[2] = {{1, 2}, {3, 4}};
+  if (seats[1].number != 4)
+  {
+    return seats[2].row;
+  }
+  return 0;
+} // ok
+int ReadReleasedTicket()
+{
+  Ticket tickets[2] = {{new int(1), "abc"}, {new int(2), "x"}};
+  delete tickets[0].seat;
+  const int value = *tickets[0].seat;
+  delete tickets[1].seat;
+  return value;
+} // CC001
+int ReadOtherTicket()
+{
+  Ticket tickets[2] = {{new int(1), "abc"}, {new int(2), "x"}};
+  delete tickets[0].seat;
+  const int value = *tickets[1].seat;
+  delete tickets[1].seat;
+  return value;
+} // ok
+void ForgetPairEnd()
+{
+  Pair pair{{new int, new int}};
+  delete pair.ends[0];
+} // CC006
+void ReleasePair()
+{
+  Pair pair{{new int, new int}};
+  delete pair.ends[0];
+  delete pair.ends[1];
+} // ok
+int GridPastEnd()
+{
+  int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};
+  return grid[1][3];
+} // CC009
+void ReleaseLocalElement()
+{
+  int value = 0;
+  int *items[1] = {&value};
+  delete items[0];
+} // CC004
+void CopyListedName()
+{
+  const char *names[] = {"ab", "cde"};
+  char dest[3];
+  __builtin_strcpy(dest, names[1]);
+} // CC009
+void CopyShortName()
+{
+  const char *names[] = {"ab", "cde"};
+  char dest[3];
+  __builtin_strcpy(dest, names[0]);
+} // ok

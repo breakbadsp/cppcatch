@@ -77,7 +77,13 @@ enum class Op
   Compound,
   Clobber,
   Complement,
-  Length
+  Length,
+  Construct,
+  Text,
+  Fill,
+  CopyText,
+  Format,
+  Read
 };
 struct Instruction
 {
@@ -87,6 +93,7 @@ struct Instruction
   int number_{};
   int bytes_{};
   int length_{-1};
+  int maximum_{-1};
   bool heap_destructor_{};
   Slot extent_{};
   Kind kind_{};
@@ -95,6 +102,10 @@ struct Instruction
   std::vector<Slot> args_{};
   std::vector<Slot> mutable_scalars_{};
   std::vector<Slot> mutable_pointers_{};
+  // Arguments passed by value to a parameter that points to a complete object type.
+  std::vector<Slot> pointees_{};
+  // Identifies the callee, so that two results of one function can be related.
+  int origin_{};
 };
 struct Parameter
 {
@@ -120,6 +131,9 @@ struct Note
   std::string text_;
   auto operator<=>(const Note &) const = default;
 };
+inline constexpr int kRaceRule = 10;
+// Opens the history of an object that the analyzed function did not create.
+inline constexpr char kUnknownOrigin[] = "object of unknown origin";
 struct Finding
 {
   Location at_;

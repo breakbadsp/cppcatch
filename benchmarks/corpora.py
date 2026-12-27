@@ -22,6 +22,8 @@ class Case:
     labels: tuple = ()
     target: str = ""
     revision: str = ""
+    # More source files of the same program, analyzed together with this one.
+    companions: tuple = ()
 
 
 def digest(path):
@@ -67,7 +69,7 @@ def juliet_target(filename, wide):
     return None
 
 
-def juliet(archive, directory, *, wide=False):
+def juliet(archive, directory, *, wide=False, linked=False):
     if digest(archive) != JULIET_SHA256:
         raise ValueError("Expected the original NIST Juliet C/C++ 1.3 archive")
     directory.mkdir()
@@ -75,6 +77,9 @@ def juliet(archive, directory, *, wide=False):
         for name in suite.namelist():
             if name.startswith("C/testcasesupport/") and name.endswith(".h"):
                 (directory / Path(name).name).write_bytes(suite.read(name))
+        support = directory / "io.c"
+        if linked:
+            support.write_bytes(suite.read("C/testcasesupport/io.c"))
         for name in sorted(suite.namelist()):
             filename = Path(name).name
             target = juliet_target(filename, wide)
@@ -92,7 +97,9 @@ def juliet(archive, directory, *, wide=False):
                     labels.append((start, end, want, fn[1]))
             if not labels or labels[0][2] == "ok" or len(labels) < 2:
                 raise ValueError(f"unexpected Juliet labels in {filename}")
-            yield Case("juliet-wide" if wide else "juliet", filename, source,
+            group = "juliet-linked" if linked else "juliet-wide" if wide else "juliet"
+            yield Case(group, filename, source, companions=(support,) if linked else (),
+                       flags=("--",) if linked else ("--", "-std=c++20"),
                        labels=tuple(labels), target=target,
                        revision=JULIET_SHA256)
 

@@ -1,6 +1,8 @@
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 
 int StackOverflowRead()
 {
@@ -426,3 +428,219 @@ void ShortCopy()
     dest[i] = source[i];
   }
 } // CC009
+void CopyTooLong()
+{
+  char dest[4];
+  std::strcpy(dest, "abcd");
+} // CC009
+void CopyFits()
+{
+  char dest[4];
+  std::strcpy(dest, "abc");
+} // ok
+void FilledSource()
+{
+  char source[16], dest[8];
+  std::memset(source, 'x', 15);
+  source[15] = '\0';
+  std::strcpy(dest, source);
+} // CC009
+void FilledSourceCut()
+{
+  char source[16], dest[8];
+  std::memset(source, 'x', 15);
+  source[7] = '\0';
+  std::strcpy(dest, source);
+} // ok
+void AppendTooLong()
+{
+  char dest[8] = "abcd";
+  std::strcat(dest, "efgh");
+} // CC009
+void AppendFits()
+{
+  char dest[8] = "abcd";
+  std::strcat(dest, "efg");
+} // ok
+void AppendLimited()
+{
+  char dest[8] = "abcd";
+  std::strncat(dest, "efghijk", 4);
+} // CC009
+void PaddedCopy()
+{
+  char dest[8];
+  std::strncpy(dest, "ab", 9);
+} // CC009
+std::size_t MissingTerminator()
+{
+  char dest[4];
+  std::strncpy(dest, "abcdef", 4);
+  return std::strlen(dest);
+} // CC009
+std::size_t AddedTerminator()
+{
+  char dest[4];
+  std::strncpy(dest, "abcdef", 3);
+  dest[3] = '\0';
+  return std::strlen(dest);
+} // ok
+void FormatTooLong()
+{
+  char dest[8];
+  std::sprintf(dest, "%s-%d", "abcdef", 5);
+} // CC009
+void FormatLimited()
+{
+  char dest[8];
+  std::snprintf(dest, sizeof dest, "%s-%d", "abcdef", 5);
+} // ok
+void FormatWrongLimit()
+{
+  char dest[8];
+  std::snprintf(dest, 16, "%s", "abcdefgh");
+} // CC009
+void PrintUnterminated()
+{
+  char text[3] = {'a', 'b', 'c'};
+  std::puts(text);
+} // CC009
+void DuplicateIndex()
+{
+  char *copy = ::strdup("abc");
+  if (copy)
+  {
+    copy[4] = 'x';
+    std::free(copy);
+  }
+} // CC009
+void WalkText()
+{
+  char source[] = "abc";
+  char dest[4];
+  char *to = dest;
+  for (const char *from = source; (*to = *from); ++from)
+  {
+    ++to;
+  }
+} // ok
+void WalkTextTooFar()
+{
+  char source[] = "abcd";
+  char dest[4];
+  char *to = dest;
+  for (const char *from = source; (*to = *from); ++from)
+  {
+    ++to;
+  }
+} // CC009
+void PlaceTooSmall()
+{
+  alignas(8) char storage[4];
+  auto *value = new (storage) long long(1);
+} // CC009
+void PlaceSecond()
+{
+  alignas(8) char storage[16];
+  auto *value = new (storage + 8) long long(1);
+} // ok
+void PointerLoop()
+{
+  int data[4]{};
+  for (int *p = data; p <= data + 4; ++p)
+  {
+    *p = 1;
+  }
+} // CC009
+void PointerLoopEnd()
+{
+  int data[4]{};
+  for (int *p = data; p != data + 4; ++p)
+  {
+    *p = 1;
+  }
+} // ok
+int SumIndex()
+{
+  int data[4]{};
+  int i = 2, j = 2;
+  return data[i + j];
+} // CC009
+void ScanWidth()
+{
+  char word[4];
+  if (std::sscanf("abcdef", "%3s", word) == 1)
+  {
+    std::puts(word);
+  }
+} // ok
+void ScanWidthTooLarge()
+{
+  char word[4];
+  std::sscanf("abcdef", "%4s", word);
+} // CC009
+void UncheckedIndex(const char *text)
+{
+  int data[8]{};
+  int i = std::atoi(text);
+  if (i >= 0)
+  {
+    data[i] = 1;
+  }
+} // CC009
+void CheckedIndex(const char *text)
+{
+  int data[8]{};
+  int i = std::atoi(text);
+  if (i >= 0 && i < 8)
+  {
+    data[i] = 1;
+  }
+} // ok
+void ParsedLength(const char *text)
+{
+  int value = 0, used = 0;
+  if (std::sscanf(text, "%d%n", &value, &used) == 1 && text[used] == '\0')
+  {
+    value = used;
+  }
+} // ok
+void LoopBelowCheckedLimit(int n)
+{
+  int data[8]{};
+  if (n <= 8)
+  {
+    for (int i = 0; i < n; ++i)
+    {
+      data[i] = i;
+    }
+  }
+} // partial:loop unrolling
+void IndexPastEveryCheck(int n)
+{
+  int data[8]{};
+  if (n >= 8)
+  {
+    data[n] = 1;
+  }
+} // CC009
+int ScanBackToMarker()
+{
+  int values[5] = {42, 8, 15, 16, 23};
+  int index = 4;
+  while (values[index] != 42)
+  {
+    --index;
+  }
+  return index;
+} // ok
+int ScanBackPastStart()
+{
+  int values[5] = {4, 8, 15, 16, 23};
+  int index = 4;
+  while (values[index] != 42)
+  {
+    --index;
+  }
+  return index;
+} // partial:loop unrolling+CC009

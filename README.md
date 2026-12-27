@@ -27,6 +27,9 @@ with a compilation database, pass the build directory and the source files.
 build/cppcatch -p build --json src/engine.cpp
 ```
 
+Name several source files in one command to follow calls, globals and fields
+between them. A function defined in a file that you leave out stays unknown.
+
 Use trusted build inputs. Run with `--headers` to include project header
 definitions, `--dump-ir` to see branch targets and `--trace` to follow executed
 operations on stderr. JSON includes findings, notes, parse status and coverage
@@ -38,10 +41,18 @@ or invocation error. Always inspect coverage, including when the exit code is 0.
 The [Phase 1 design](docs/phase-1-design.md) describes CC001 through CC008.
 The memory pass also handles ordinary integral and enum `switch` dispatch,
 fallthrough and cleanup. Its per-function results appear in `functions`.
-Partial analysis can produce findings, but uncertain ownership suppresses leak
-reports. A switch covering all named enumerators can still receive an unnamed
+Partial analysis can produce findings, because each one rests on a path that was
+followed in full up to that point. Uncertain ownership suppresses leak reports.
+A loop with an unknown condition runs three times and then leaves, which
+records a `loop unrolling` gap. A switch covering all named enumerators can still receive an unnamed
 value. If only that possibility leads to a leak, CppCatch records an
 `unnamed enum value` gap. Skipped functions have no memory verdict.
+A defect inside a helper that received an object already in a bad state is
+reported at the outermost such call, once for each caller.
+
+Common C library functions have effect tables in `src/library.cpp`. Any other
+function without a visible body is an `opaque call`. It may keep, change or
+release what it receives, so CppCatch reports no leak that depends on it.
 
 For a raw pointer returned after a proven release, CppCatch reports CC002
 at the return and follows the allocation into a visible caller. A later
@@ -51,9 +62,11 @@ the target preserves the pointer value when copying it. C++ leaves that
 
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,
-including selected `memcpy`, `memmove` and `memset` calls. Forming a one-past
-address is allowed. Unknown sizes, symbolic indices and general subobject
-bounds can go unchecked even in a completed function.
+including C string, formatting and scanning calls whose text length is known.
+Forming a one-past address is allowed. An index read from outside the program
+is reported when a check leaves values that are out of range. Other unknown
+sizes and indices, such as a parameter or the length of a `std::string`, can go
+unchecked even in a completed function.
 
 **CC010** reports a possible race with both access locations and the worker
 launch sites. It looks for overlapping accesses to the same scalar or field

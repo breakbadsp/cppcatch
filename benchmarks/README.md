@@ -14,6 +14,8 @@ python3 benchmarks/run.py --suite juliet-wide --output build/wide-base.json
 python3 benchmarks/run.py --suite fixtures juliet --baseline build/baseline.json --output build/current.json
 python3 benchmarks/run.py --suite juliet-wide --baseline build/wide-base.json --output build/wide.json
 python3 benchmarks/race_pairs.py --binary build/base build/cppcatch --output build/race-pairs.json
+python3 benchmarks/run.py --suite juliet-linked --output build/linked.json
+python3 benchmarks/memory_pairs.py --binary build/base build/cppcatch --output build/memory-pairs.json
 python3 benchmarks/run.py --suite projects history --root ~/src --output build/projects.json
 python3 benchmarks/run.py --suite database --database build --output build/self.json
 python3 benchmarks/run.py --suite compatibility --root ~/src --output build/compatibility.json
@@ -36,6 +38,9 @@ python3 benchmarks/run.py --suite compatibility --root ~/src --output build/comp
   exception](https://eel.is/c++draft/class.mem.general) applies to struct
   members and cannot justify those reads. Inspect `units` by filename suffix
   and count incomplete controls separately, including the variant 34 controls.
+* `juliet-linked` scores the same units with Juliet's `io.c` on the command line,
+  so its print helpers have bodies. Real projects are analyzed this way. Keep
+  `juliet-wide` as the figure to compare with earlier phases.
 * `projects` uses four source files in local Triangulator and SP checkouts.
   `database` analyzes each distinct source in a compile database. These have
   no truth labels. `compatibility` checks Modern Exchange separately so an
@@ -70,6 +75,29 @@ where labelled, 95% precision and 90% recall. Each group records any
 
 `--jobs` measures several units at once. Compare verdicts from such a run, but
 take timings only from a run with one job.
+
+## Memory pairs
+
+`memory_pairs.py` scores 60 defects and 60 corrected copies for CC001, CC003,
+CC004, CC005, CC006 and CC009. AddressSanitizer runs every function and has to
+agree with the label. `--no-oracle` skips it, which is how CTest runs. A false
+alarm or fewer hits than `--minimum-hits` fails the run. `other rule` is the
+same defect under another code and does not count as a hit.
+
+The sample was written without access to the analyzer or its tests. The first
+result was 39 of 60 defects with 2 false alarms, against 23 with 2 false alarms
+before Phase 4. Some of its cases then guided fixes, so later results say
+nothing about unseen code. `NameCopiedToHeap` is a known silent miss, because
+the length of a `std::string` is not modelled.
+
+## Memory sweep
+
+`python3 benchmarks/memory_sweep.py` generates 21,064 functions from
+combinations of allocation, branch, call, release and access, plus string and
+index operations, then compares the verdicts with AddressSanitizer. It takes
+about a minute. Run it after changing `src/engine.cpp` or `src/text.cpp`.
+A false alarm or a silent miss fails the run. An index with an unknown value is
+counted as `unproven index`, because nothing says that a bad value occurs.
 
 ## Race pairs
 
