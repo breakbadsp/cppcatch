@@ -6,7 +6,8 @@ group guards an unknown number before it reaches a buffer, and the input group d
 the same with a number that is read from outside the program. The search group keeps a
 pointer that a library function found in a string. The shared group changes a global
 array in one function and uses it in another. The parts group ends and replaces one
-member of an object. Only these generated programs are built and run.
+member of an object. The checks group allocates after one check on a number or a
+length and releases after another. Only these generated programs are built and run.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -111,7 +112,7 @@ TEXT = ["strcpy(d, s);", "strncpy(d, s, 8);", "strncpy(d, s, 9);", "strncpy(d, s
         "char *e = new char[strlen(s) + 1]; strcpy(e, s); delete[] e;",
         "puts(s);", "strcpy(d + 4, s);", "memmove(d, d + 1, 7); strcpy(d, s);",
         "memset(d, 'q', 8); d[7] = 0; strcat(d, s);"]
-GROUPS = "lifetime", "text", "index", "input", "search", "shared", "parts"
+GROUPS = "lifetime", "text", "index", "input", "search", "shared", "parts", "checks"
 LENGTHS = [3, 6, 7, 8]
 GUARD = ["", "if (n < 4)", "if (n >= 0)", "if (n >= 0 && n < 4)", "if (n > 0 && n <= 4)", "if (n >= 4)",
          "if (!(n < 0 || n > 3))", "if (n < 0 || n > 3) return;", "if (n > 9) return; if (n >= 4)",
@@ -126,7 +127,8 @@ INDEX = ["a[n] = 1;", "int v = a[n];", "*(a + n) = 1;", "int *p = &a[0]; p += n;
          "for (int i = 0; i <= n; i += 2) a[i] = 1;", "memset(a, 0, n * 4);", "short s = n; a[s] = 1;",
          "long k = n; a[k] = 1;", "unsigned char c = n; a[c] = 1;", "a[3 - n] = 1;", "a[n / 2] = 1;"]
 ARRAY = {"stack": ("int a[4]{};", ""), "heap": ("int *a = new int[4]();", "delete[] a;"),
-         "member": ("struct { int a[4]; } o{}; int *a = o.a;", "")}
+         "member": ("struct { int a[4]; } o{}; int *a = o.a;", ""),
+         "heap member": ("struct O { int a[4]; }; O *o = new O{}; int *a = o->a;", "delete o;")}
 INPUT = {
     "atoi": "int n = atoi(Word());", "strtol": "long n = strtol(Word(), nullptr, 10);",
     "strtoul": "size_t n = strtoul(Word(), nullptr, 10);",
@@ -135,9 +137,23 @@ INPUT = {
 }
 INPUT_GUARD = GUARD + ["if (n >= 0 && n < sizeof(int[4]) / sizeof(int))", "if ((unsigned)n < 4)",
                        "if ((size_t)n >= 4) return;", "size_t u = n; if (u < 4)", "if (n == 0)",
-                       "switch (n) { case 0: break; default: return; }", "const int z = Number(); if (n >= 0 && n < z && z <= 4)"]
+                       "switch (n) { case 0: break; default: return; }", "const int z = Number(); if (n >= 0 && n < z && z <= 4)",
+                       "if (n / 4 == 0)", "if (n >= 0 && n / 4 < 1)", "if ((n & ~3) == 0)", "if (n & ~3) return;",
+                       "if (n >> 2 == 0)", "if (n >> 3) return;", "if (n >= 0 && n * sizeof(int) < sizeof(int[4]))",
+                       "if (abs((int)n) < 4)", "if ((n >= 0) & (n < 4))", "if (n + 1 < 5)", "if (n + 1 > 4) return;",
+                       "if (4 - n > 0 && n >= 0)"]
 INPUT_INDEX = INDEX + ["int k = n + 1; if (k > 0 && k < 4) a[k] = 1;", "a[n == 2] = 1;", "a[!!n] = 1;",
-                       "bool k = n; a[k] = 1;", "a[(unsigned char)n & 3] = 1;", "a[(unsigned)n % 4] = 1;"]
+                       "bool k = n; a[k] = 1;", "a[(unsigned char)n & 3] = 1;", "a[(unsigned)n % 4] = 1;",
+                       "int k = n / 2; if (n >= 0 && n <= 7) a[k] = 1;", "int k = n * 3; if (n >= 0 && n <= 1) a[k] = 1;",
+                       "if (n >= 0 && n <= 3) a[4 - n] = 1;"]
+# Pairs of these decide whether memory is allocated and whether it is released.
+SUBJECT = {"int": "int n = Number();", "unsigned": "unsigned n = Number();", "input": "int n = atoi(Word());",
+           "length": "const char *w = Name(); size_t n = strlen(w);"}
+CHECKS = ["n > 3", "n >= 4", "n + 1 > 4", "n < 1", "!n", "n == 0", "n != 4", "n & 1", "n & 4", "(n >> 2) & 1", "n % 2",
+          "n / 4", "n * 2 > 7", "(unsigned)n < 4", "(int)n < 0", "(signed char)n < 0", "(unsigned char)n > 127",
+          "abs((int)n) > 3", "n > 0 && n < 5", "!(n <= 0 || n >= 5)", "(n & 5) == 5", "(n & ~3) != 0"]
+LENGTH_CHECKS = ["strlen(w) > 3", "strlen(w) >= 4", "strlen(w) + 1 > 4", "!*w", "std::string(w).size() > 3",
+                 "!std::string_view(w).empty()"]
 STORE = {"stack": ("char b[16]; char *d = b;", ""), "heap": ("char *d = (char *)malloc(16); if (!d) return;", "free(d);"),
          "member": ("struct { char d[16]; } o; char *d = o.d;", ""), "global": ("char *d = g;", "")}
 FILL = ['strcpy(d, "ab:cd");', 'strcpy(d, "abcdefgh:jklm");', 'strcpy(d, "12:34567890");', 'd[0] = 0;']
@@ -168,7 +184,7 @@ RESIZE = [
     'char b[{N}]; int k = sscanf("abcdefghijk", "%5c", b);', 'int *p = new int(1); int n = {N}; *(unsigned char *)&n = 0; if (!n) delete p; else free(malloc(1));',
     'struct { int a; char n[4]; int z; } o{}; char *q = o.n; int *a = (int *)(q - 4); *a = {N};',
 ]
-VALUES = [0, 1, 3, 4, 5, 9, -1, 260, -5, -252, 4294967292]
+VALUES = [0, 1, 2, 3, 4, 5, 9, -1, -2, -3, 260, -5, -252, 4294967292]
 
 
 def candidates():
@@ -188,6 +204,10 @@ def candidates():
 
 
     for source, array, guard, index in itertools.product(INPUT, ARRAY, INPUT_GUARD, INPUT_INDEX):
+        if array == "member":
+            # Without a red zone around it the runtime misses the wilder indices. The heap
+            # member has one.
+            continue
         # How the number arrives and where the array lives have no effect on each other.
         if array != "stack" and source != "atoi":
             continue
@@ -209,13 +229,21 @@ def candidates():
     for part, use in itertools.product(PARTS_OF, PART_USE):
         setup, other, cleanup = PARTS_OF[part]
         yield "parts", f"{part}, {use}", f"{setup} {use} {cleanup}".replace("{O}", other)
+    for subject, setup in SUBJECT.items():
+        checks = CHECKS
+        if subject == "length":
+            # No text is long enough to have a negative length.
+            checks = [check for check in CHECKS if check != "(int)n < 0"] + LENGTH_CHECKS
+        for first, second in itertools.product(checks, repeat=2):
+            body = f"{setup} int *p = nullptr; if ({first}) p = new int(1); if ({second}) delete p;"
+            yield "checks", f"{subject}, {first} then {second}", body
     for operation, text, size, shift in itertools.product(RESIZE, ["a", "abc"], [4, 7, 8, 12], [1, 3]):
         body = operation.replace("{X}", text).replace("{N}", str(size)).replace("{M}", str(shift))
         yield "parts", body, body
 
 
 def runs(body):
-    if "Word()" in body or "Number()" in body:
+    if re.search(r"(Word|Number|Name)\(\)", body):
         return len(VALUES)
     return 8 if body.count("On()") > 2 else 4 if "On()" in body else 1
 
@@ -223,7 +251,7 @@ def runs(body):
 def write(source, bodies):
     lines = PRELUDE.splitlines()
     # The analyzer cannot see the value, so both branches stay possible for it.
-    lines += ["bool On();", "int Number();", "const char *Word();", "void Outside();"]
+    lines += ["bool On();", "int Number();", "const char *Word();", "const char *Name();", "void Outside();"]
     first = len(lines) + 1
     lines += [f"void F{n}() {{ {body} }}" for n, body in enumerate(bodies)]
     source.write_text("\n".join(lines) + "\n")
@@ -234,6 +262,8 @@ def write(source, bodies):
         f"long long Any() {{ const long long values[] = {{{', '.join(map(str, VALUES))}}}; return values[answers]; }}",
         "int Number() { return int(Any()); }",
         "const char *Word() { static char word[24]; snprintf(word, sizeof word, \"%lld\", Any()); return word; }",
+        "const char *Name() { const int sizes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 129, 130, 132}; static char name[200];",
+        "  memset(name, 'n', sizeof name); name[sizes[answers]] = 0; return name; }",
         "void Outside() { g[0] = 0; }",
         "bool On() { const bool on = answers & 1; answers >>= 1; return on; }",
         f"void (*const kCases[])() = {{{table}}};",
@@ -262,7 +292,7 @@ REPORTS = [("null", b"SEGV"), ("CC003", b"attempting double-free"), ("CC004", b"
 def truth(program):
     # A frame on the heap would keep a dropped pointer visible to the leak check. ASan
     # treats an operator new of another size as a mismatch, which is not a rule here.
-    options = ("detect_leaks=1:symbolize=0:detect_stack_use_after_return=0"
+    options = ("detect_leaks=1:redzone=2048:symbolize=0:detect_stack_use_after_return=0"
                ":new_delete_type_mismatch=0:alloc_dealloc_mismatch=1")
     result = subprocess.run([program], capture_output=True, timeout=300,
                             env=dict(os.environ, ASAN_OPTIONS=options))

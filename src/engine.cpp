@@ -57,6 +57,9 @@ struct Storage
   ByteText text_{};
   // Numbers last read from or written to an element, by offset and width.
   std::map<std::int64_t, std::pair<int, Value>> cells_{};
+  // The unknown length of the text at an offset, by element width. Asking again
+  // without a write in between gives the same number.
+  std::map<std::pair<std::int64_t, int>, int> lengths_{};
   // Byte ranges of objects ended by an explicit destructor call. The storage survives.
   std::map<std::int64_t, std::int64_t> dead_objects_{};
   // A global array, which any function without a visible body may change.
@@ -86,8 +89,10 @@ struct Link
 {
   enum class Kind
   {
-    // The result depends on the source in a way that ranges cannot follow.
-    Tainted = 0,
+    // The result depends on the sources in a way that ranges cannot follow.
+    Opaque = 0,
+    // The source and a constant, combined by an operation that ranges follow.
+    Computed,
     // The source plus a constant.
     Shifted,
     // The source in another type, equal wherever that type can hold it.
@@ -99,7 +104,17 @@ struct Link
   };
   Kind kind_{};
   int source_{};
+  // The constant of the operation.
   std::int64_t shift_{};
+  std::string op_{};
+  int other_{};
+};
+// A decision on a number, and the bits of the original number it can depend on.
+struct Decision
+{
+  int subject_{};
+  std::uint64_t bits_{};
+  bool exact_{};
 };
 struct Forks
 {
@@ -140,6 +155,8 @@ struct State
   bool blind_{};
   // Set when two results of one opaque function decided this path. They may be equal.
   bool correlated_{};
+  // The same for checks on numbers computed from one another.
+  bool related_{};
   std::map<int, Interval> intervals_;
   std::map<int, Comparison> comparisons_;
   std::map<int, int> origins_;
@@ -158,6 +175,14 @@ struct State
   // engine knows how long the string is but not what it says.
   std::set<int> contents_;
   bool uncertain_text_{};
+  // Unknown text lengths, and the one that a decision on this path rests on.
+  std::set<int> lengths_;
+  int decided_length_{};
+  // Characters say something about the length too.
+  std::set<int> characters_;
+  bool decided_character_{};
+  // Decisions by the number that their subjects were computed from.
+  std::map<int, std::vector<Decision>> decided_;
 };
 // An unresolved pointer reference can designate any exposed pointer slot or
 // another unresolved reference. A write invalidates those alternatives in both
@@ -186,11 +211,24 @@ void InvalidateAliases(State &p_state, int p_written)
   }
   std::ranges::for_each(unresolved, forget);
 }
-void ForgetCells(Storage &p_block, std::int64_t p_begin, std::int64_t p_end)
+void ForgetNumbers(Storage &p_block)
+{
+  p_block.cells_.clear();
+  p_block.lengths_.clear();
+}
+void ReplaceCells(Storage &p_block, std::int64_t p_begin, std::int64_t p_end)
 {
   std::erase_if(p_block.cells_, [&](const auto &p_cell)
                 { return p_cell.first < p_end && p_cell.first + p_cell.second.first > p_begin; });
 }
+void ForgetCells(Storage &p_block, std::int64_t p_begin, std::int64_t p_end)
+{
+  ReplaceCells(p_block, p_begin, p_end);
+  p_block.lengths_.clear();
+}
+// Names for operations that are not spelled as a compound assignment.
+constexpr const char *kSubtractFrom = "constant -=";
+constexpr const char *kMagnitude = "abs";
 constexpr std::int64_t kLowest = std::numeric_limits<std::int64_t>::min();
 constexpr std::int64_t kHighest = std::numeric_limits<std::int64_t>::max();
 Interval Both(const Interval &p_left, const Interval &p_right)
@@ -212,6 +250,15 @@ Interval Shift(Interval p_range, std::int64_t p_distance)
     }
   }
   return p_range;
+}
+// The same for arithmetic in a type, or nothing when an unsigned number can wrap.
+std::optional<Interval> Move(const Interval &p_range, std::int64_t p_distance,
+                             const Interval &p_type)
+{
+  const auto moved = Shift(p_range, p_distance);
+  const bool wraps =
+      p_type.low_ >= 0 && (!Inside(moved, p_type) || (p_distance > 0 && p_range.high_ == kHighest));
+  return wraps ? std::nullopt : std::optional(moved);
 }
 Interval TypeRange(int p_domain)
 {
@@ -240,6 +287,19 @@ std::optional<Interval> Combine(const std::string &p_op, const Interval &p_range
   if (p_op == "-=")
   {
     return Shift(p_range, -p_constant);
+  }
+  if (p_op == kSubtractFrom || p_op == kMagnitude)
+  {
+    const auto negate = [](std::int64_t p_end) { return p_end == kLowest ? kHighest : -p_end; };
+    const Interval mirrored{p_range.high_ == kHighest ? kLowest : -p_range.high_,
+                            negate(p_range.low_)};
+    if (p_op == kSubtractFrom)
+    {
+      return Shift(mirrored, p_constant);
+    }
+    return positive             ? p_range
+           : p_range.high_ <= 0 ? mirrored
+                                : Interval{0, std::max(p_range.high_, mirrored.high_)};
   }
   if (p_op == "*=" && p_constant >= 0)
   {
@@ -283,6 +343,42 @@ std::optional<Interval> Combine(const std::string &p_op, const Interval &p_range
     return Interval{0, mask - 1};
   }
   return std::nullopt;
+}
+// The numbers that an operation can have started from to give a result in the range.
+std::optional<Interval> Undo(const std::string &p_op, const Interval &p_range,
+                             std::int64_t p_constant)
+{
+  if (p_op == kSubtractFrom)
+  {
+    return Combine(p_op, p_range, p_constant);
+  }
+  if (p_op == kMagnitude)
+  {
+    return Interval{p_range.high_ == kHighest ? kLowest : -p_range.high_, p_range.high_};
+  }
+  const auto scale = p_op == ">>=" ? std::int64_t{1} << p_constant : p_constant;
+  if (scale < 1 || (p_op != "*=" && p_op != "/=" && p_op != ">>="))
+  {
+    return std::nullopt;
+  }
+  if (p_op == "*=")
+  {
+    const auto low = p_range.low_ / scale + (p_range.low_ % scale > 0);
+    const auto high = p_range.high_ / scale - (p_range.high_ % scale < 0);
+    return Interval{p_range.low_ == kLowest ? kLowest : low,
+                    p_range.high_ == kHighest ? kHighest : high};
+  }
+  // Division drops the fraction towards zero, a shift drops it downwards.
+  const bool down = p_op == ">>=";
+  const auto multiply = [&](std::int64_t p_end, std::int64_t p_rest)
+  {
+    std::int64_t result{};
+    const bool overflow = __builtin_mul_overflow(p_end, scale, &result) ||
+                          __builtin_add_overflow(result, p_rest, &result);
+    return !overflow ? result : p_end < 0 ? kLowest : kHighest;
+  };
+  return Interval{multiply(p_range.low_, down || p_range.low_ > 0 ? 0 : 1 - scale),
+                  multiply(p_range.high_, down || p_range.high_ >= 0 ? scale - 1 : 0)};
 }
 Slot Binding(const Storage &p_block, const Value &p_address)
 {
@@ -405,8 +501,11 @@ private:
   Interval Span(const State &p_state, int p_predicate, int p_depth = 0) const;
   void Limit(State &p_state, int p_slot, int p_domain);
   // Carries a decision on a computed number back to what it was computed from.
-  void Narrow(State &p_state, int p_predicate);
-  void Trust(State &p_state, const Value &p_value);
+  // Returns whether that kept everything the decision says.
+  bool Narrow(State &p_state, int p_predicate);
+  void Associate(State &p_state, int p_subject, bool p_exact);
+  // A check that ranges cannot express still counts as a check.
+  void Trust(State &p_state, const Value &p_value, int p_depth = 0);
   bool Tainted(const State &p_state, int p_predicate) const;
   bool Contents(const State &p_state, int p_predicate) const;
   int Result(State &p_state, const std::string &p_op, int p_left, std::int64_t p_right,
@@ -419,6 +518,7 @@ private:
   void Compound(State &p_state, const Instruction &p_op, int p_source, int p_right, int p_out);
   void Share(State &p_state, const Function &p_function, const Frame &p_frame);
   bool Suspect(State &p_state);
+  void Measured(State &p_state, const Value &p_address, int p_width, int p_out);
   void Decide(State &p_state, int p_predicate, bool p_truth);
   void Queue(State p_state);
   void Enter(State &p_state, int p_id, int p_destination, const std::vector<int> &p_args);
@@ -911,7 +1011,7 @@ void Engine::Escape(State &p_state, Value p_value, bool p_opaque)
     }
     block.unknown_ = true;
     block.text_.Clear();
-    block.cells_.clear();
+    ForgetNumbers(block);
     if (block.binding_)
     {
       forget(block.binding_);
@@ -1046,6 +1146,12 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     {
       continue;
     }
+    if (p_state.related_)
+    {
+      // The checks that led here may exclude each other.
+      Gap(p_state, "related conditions");
+      return;
+    }
     ReportBug(p_state, p_op.at_, 6, "allocation lost on exit", static_cast<int>(i),
               PathAction::Continue);
   }
@@ -1092,6 +1198,27 @@ void Engine::Branch(State &p_state, const Instruction &p_op, int p_source)
   {
     const auto [it, fresh] = p_state.decided_origins_.try_emplace(origin->second, subject);
     p_state.correlated_ |= !fresh && it->second != subject;
+  }
+  // Two lengths, or a length and a character, can come from the same text without the
+  // engine knowing it. The decisions on them may contradict each other.
+  auto root = subject;
+  const auto of_text = [&]
+  { return p_state.lengths_.contains(root) || p_state.characters_.contains(root); };
+  for (int depth = 0; depth < 8 && root && !of_text(); ++depth)
+  {
+    const auto it = p_state.links_.find(root);
+    root = it == p_state.links_.end() ? 0 : it->second.source_;
+  }
+  if (p_state.lengths_.contains(root))
+  {
+    p_state.related_ |=
+        p_state.decided_character_ || (p_state.decided_length_ && p_state.decided_length_ != root);
+    p_state.decided_length_ = root;
+  }
+  else if (p_state.characters_.contains(root))
+  {
+    p_state.related_ |= p_state.decided_length_ != 0;
+    p_state.decided_character_ = true;
   }
   // One of the two outcomes may contradict what the string says.
   p_state.uncertain_text_ |= Contents(p_state, subject);
@@ -1149,7 +1276,7 @@ Interval Engine::Span(const State &p_state, int p_predicate, int p_depth) const
   }
   if (const auto it = p_state.links_.find(p_predicate); it != p_state.links_.end() && p_depth < 8)
   {
-    const auto &[kind, source, shift] = it->second;
+    const auto &[kind, source, shift, op, other] = it->second;
     const auto from = Span(p_state, source, p_depth + 1);
     const auto domain = p_state.domains_.find(p_predicate);
     const auto type = domain == p_state.domains_.end() ? Interval{} : domain->second;
@@ -1159,11 +1286,22 @@ Interval Engine::Span(const State &p_state, int p_predicate, int p_depth) const
       const bool zero = !from.low_ && !from.high_;
       range = Both(range, {nonzero, !zero});
     }
-    else if (const auto moved = Shift(from, shift);
-             kind != Link::Kind::Tainted && kind != Link::Kind::Truncated &&
-             (Inside(moved, type) || (kind == Link::Kind::Shifted && type.low_ < 0)))
+    else if (kind == Link::Kind::Shifted)
     {
-      range = Both(range, moved);
+      range = Both(range, Move(from, shift, type).value_or(type));
+    }
+    else if (kind == Link::Kind::Computed)
+    {
+      const auto result = Combine(op, from, shift);
+      if (result && (type.low_ < 0 || Inside(*result, type)))
+      {
+        range = Both(range, *result);
+      }
+    }
+    else if (kind != Link::Kind::Opaque && Inside(from, type))
+    {
+      // A conversion keeps every number that the new type can hold.
+      range = Both(range, from);
     }
   }
   const auto exclude = [&](std::int64_t p_value)
@@ -1215,8 +1353,7 @@ void Engine::Limit(State &p_state, int p_slot, int p_domain)
 {
   auto &value = p_state.slots_[p_slot];
   if (!p_slot || !p_domain || std::abs(p_domain) == 1 || value.target_ || value.integer_ ||
-      value.inverted_ || value.failed_ || value.unknown_length_ || value.member_ ||
-      value.case_source_)
+      value.inverted_ || value.failed_ || value.member_ || value.case_source_)
   {
     return;
   }
@@ -1227,25 +1364,27 @@ void Engine::Limit(State &p_state, int p_slot, int p_domain)
   auto &range = p_state.domains_[value.predicate_];
   range = Both(range, TypeRange(p_domain));
 }
-void Engine::Narrow(State &p_state, int p_predicate)
+bool Engine::Narrow(State &p_state, int p_predicate)
 {
+  bool exact = true;
   for (int depth = 0; depth < 8; ++depth)
   {
     const auto it = p_state.links_.find(p_predicate);
     if (it == p_state.links_.end())
     {
-      return;
+      return exact;
     }
-    const auto [kind, source, shift] = it->second;
+    const auto [kind, source, shift, op, other] = it->second;
     const auto range = Span(p_state, p_predicate);
-    if (kind == Link::Kind::Truncated)
+    const auto undone =
+        kind == Link::Kind::Computed ? Undo(op, range, shift) : std::optional<Interval>{};
+    if (kind == Link::Kind::Truncated || kind == Link::Kind::Opaque ||
+        (kind == Link::Kind::Computed && !undone))
     {
-      // Someone checked part of the number. Which values that leaves is unclear.
-      Trust(p_state, Value{.predicate_ = source});
-    }
-    if (kind == Link::Kind::Tainted || kind == Link::Kind::Truncated)
-    {
-      return;
+      // Someone checked part of the number. Which values that leaves is unclear, but a
+      // truncated part is a number of its own with a known range.
+      Trust(p_state, Value{.predicate_ = kind == Link::Kind::Truncated ? source : p_predicate});
+      return false;
     }
     if (kind == Link::Kind::Truth)
     {
@@ -1253,34 +1392,93 @@ void Engine::Narrow(State &p_state, int p_predicate)
       {
         Decide(p_state, source, range.low_ != 0);
       }
-      return;
+      return true;
     }
     const auto domain = p_state.domains_.find(source);
-    const auto moved = Shift(range, -shift);
+    const auto moved = undone ? *undone : Shift(range, -shift);
     if (domain == p_state.domains_.end())
     {
-      return;
+      return false;
     }
     // Outside the type of the source an unsigned computation has wrapped. A signed
     // one is not allowed to.
-    const bool wraps = kind == Link::Kind::Cast || domain->second.low_ >= 0;
+    const bool wraps = !undone && (kind == Link::Kind::Cast || domain->second.low_ >= 0);
     if (wraps && !Inside(moved, domain->second))
     {
-      return;
+      return false;
     }
     auto &known = p_state.intervals_[source];
-    known = Both(known, moved);
+    const auto narrowed = Both(known, moved);
+    if (const auto left = Both(narrowed, Span(p_state, source)); left.low_ > left.high_)
+    {
+      // Only a wrapped computation gives this result.
+      Trust(p_state, Value{.predicate_ = source});
+      return false;
+    }
+    known = narrowed;
+    // Both signs give the same magnitude, so a gap remains around zero.
+    exact &= op != kMagnitude || range.low_ <= 0;
     p_predicate = source;
   }
+  return false;
 }
-void Engine::Trust(State &p_state, const Value &p_value)
+// Two decisions that ranges cannot relate can still exclude each other when they
+// look at the same bits of one number.
+void Engine::Associate(State &p_state, int p_subject, bool p_exact)
 {
-  auto key = p_value.predicate_;
-  for (int depth = 0; key && depth < 8; ++depth)
+  auto root = p_subject;
+  auto bits = ~std::uint64_t{0};
+  for (int depth = 0; depth < 8; ++depth)
   {
-    p_state.inputs_.erase(key);
-    const auto it = p_state.links_.find(key);
-    key = it == p_state.links_.end() ? 0 : it->second.source_;
+    const auto it = p_state.links_.find(root);
+    if (it == p_state.links_.end() || !it->second.source_)
+    {
+      break;
+    }
+    const auto &link = it->second;
+    if (link.kind_ == Link::Kind::Computed && link.op_ == "&=")
+    {
+      bits &= static_cast<std::uint64_t>(link.shift_);
+    }
+    else if (link.kind_ == Link::Kind::Computed && link.op_ == ">>=")
+    {
+      bits <<= link.shift_;
+    }
+    else if (link.kind_ == Link::Kind::Shifted || link.kind_ == Link::Kind::Computed ||
+             link.kind_ == Link::Kind::Opaque)
+    {
+      bits = ~std::uint64_t{0};
+    }
+    root = link.source_;
+  }
+  auto &decided = p_state.decided_[root];
+  for (const auto &other : decided)
+  {
+    p_state.related_ |=
+        other.subject_ != p_subject && (!p_exact || !other.exact_) && (other.bits_ & bits);
+  }
+  if (std::ranges::none_of(decided, [&](const Decision &p_other)
+                           { return p_other.subject_ == p_subject && p_other.exact_ == p_exact; }))
+  {
+    decided.push_back({p_subject, bits, p_exact});
+  }
+}
+void Engine::Trust(State &p_state, const Value &p_value, int p_depth)
+{
+  const auto key = p_value.predicate_;
+  if (!key || p_depth > 8)
+  {
+    return;
+  }
+  p_state.inputs_.erase(key);
+  if (const auto it = p_state.comparisons_.find(key); it != p_state.comparisons_.end())
+  {
+    Trust(p_state, Value{.predicate_ = it->second.source_}, p_depth + 1);
+  }
+  if (const auto it = p_state.links_.find(key); it != p_state.links_.end())
+  {
+    Trust(p_state, Value{.predicate_ = it->second.source_}, p_depth + 1);
+    Trust(p_state, Value{.predicate_ = it->second.other_}, p_depth + 1);
   }
 }
 bool Engine::Tainted(const State &p_state, int p_predicate) const
@@ -1292,7 +1490,9 @@ bool Engine::Tainted(const State &p_state, int p_predicate) const
       return true;
     }
     const auto it = p_state.links_.find(p_predicate);
-    p_predicate = it == p_state.links_.end() ? 0 : it->second.source_;
+    p_predicate = it == p_state.links_.end() || it->second.kind_ == Link::Kind::Opaque
+                      ? 0
+                      : it->second.source_;
   }
   return false;
 }
@@ -1326,6 +1526,12 @@ int Engine::Result(State &p_state, const std::string &p_op, int p_left, std::int
 void Engine::Decide(State &p_state, int p_predicate, bool p_truth)
 {
   p_state.conditions_[p_predicate] = p_truth;
+  // A range cannot leave out one value in the middle.
+  const auto splits = [&](int p_source, std::int64_t p_value)
+  {
+    const auto range = Span(p_state, p_source);
+    return range.low_ < p_value && range.high_ > p_value;
+  };
   if (const auto it = p_state.comparisons_.find(p_predicate); it != p_state.comparisons_.end())
   {
     const auto [source, bound, less] = it->second;
@@ -1338,7 +1544,7 @@ void Engine::Decide(State &p_state, int p_predicate, bool p_truth)
     {
       interval.low_ = std::max(interval.low_, bound);
     }
-    Narrow(p_state, source);
+    Associate(p_state, source, Narrow(p_state, source));
     return;
   }
   for (const auto &[item, key] : p_state.cases_)
@@ -1349,11 +1555,13 @@ void Engine::Decide(State &p_state, int p_predicate, bool p_truth)
       {
         p_state.intervals_[item.first] = {item.second, item.second};
       }
-      Narrow(p_state, item.first);
+      const bool exact = Narrow(p_state, item.first);
+      Associate(p_state, item.first, exact && (p_truth || !splits(item.first, item.second)));
       return;
     }
   }
-  Narrow(p_state, p_predicate);
+  const bool exact = Narrow(p_state, p_predicate);
+  Associate(p_state, p_predicate, exact && (!p_truth || !splits(p_predicate, 0)));
 }
 void Engine::Relate(State &p_state, int p_out, int p_source, const std::string &p_op,
                     std::int64_t p_bound)
@@ -1431,11 +1639,6 @@ void Engine::Test(State &p_state, const Instruction &p_op, int p_out, int p_left
     {
       value->integer_ = value->target_ ? value->integer_ : Known(p_state, *value);
     }
-  }
-  if (a.unknown_length_ || b.unknown_length_)
-  {
-    slots[p_out] = Value{.unknown_length_ = true};
-    return;
   }
   if (p_op.kind_ == Kind::Raw && p_right)
   {
@@ -1695,6 +1898,25 @@ TextLength Engine::Measure(State &p_state, const Value &p_address, int p_width,
   }
   return length;
 }
+// Gives an unknown text length a number that later checks can agree on.
+void Engine::Measured(State &p_state, const Value &p_address, int p_width, int p_out)
+{
+  int key = 0;
+  if (p_address.target_ && !p_address.member_ && !p_address.drifts_)
+  {
+    auto &known = p_state.memory_[p_address.target_].lengths_[{p_address.offset_, p_width}];
+    known = known ? known : p_state.next_predicate_++;
+    key = known;
+  }
+  else
+  {
+    key = p_state.next_predicate_++;
+  }
+  p_state.lengths_.insert(key);
+  // No text comes near the largest number, so adding to a length never wraps.
+  p_state.domains_[key] = {0, kHighest / 2};
+  p_state.slots_[p_out].predicate_ = key;
+}
 void Engine::Text(State &p_state, const Instruction &p_op, const Value &p_address)
 {
   auto &text = p_state.memory_[p_address.target_].text_;
@@ -1787,13 +2009,13 @@ void Engine::CopyText(State &p_state, const Instruction &p_op, const Value &p_to
   if (p_to.drifts_)
   {
     p_state.memory_[p_to.target_].text_.Clear();
-    p_state.memory_[p_to.target_].cells_.clear();
+    ForgetNumbers(p_state.memory_[p_to.target_]);
     unproven();
     return;
   }
   const bool append = p_op.text_ == "append";
   auto &text = p_state.memory_[p_to.target_].text_;
-  p_state.memory_[p_to.target_].cells_.clear();
+  ForgetNumbers(p_state.memory_[p_to.target_]);
   if (p_op.extent_ && !known_limit)
   {
     if (writable())
@@ -1887,7 +2109,7 @@ void Engine::Format(State &p_state, const Instruction &p_op, const Value &p_to, 
   if (p_to.target_ && !p_to.member_ && limit != 0)
   {
     auto &text = p_state.memory_[p_to.target_].text_;
-    p_state.memory_[p_to.target_].cells_.clear();
+    ForgetNumbers(p_state.memory_[p_to.target_]);
     text.Forget(p_to.drifts_ ? INT64_MIN : p_to.offset_, INT64_MAX);
     const auto high = Bounds(p_state.memory_[p_to.target_], p_to).high_;
     if (!p_op.extent_ && !exact && high && !p_state.memory_[p_to.target_].bounds_reported_ &&
@@ -1945,7 +2167,7 @@ void Engine::Construct(State &p_state, const Instruction &p_op, const Value &p_a
   if (p_address.drifts_)
   {
     block.text_.Clear();
-    block.cells_.clear();
+    ForgetNumbers(block);
     return;
   }
   const auto count = p_op.extent_
@@ -1990,7 +2212,7 @@ void Engine::Store(State &p_state, const Instruction &p_op, Value p_address, int
         __builtin_add_overflow(p_address.offset_, bytes, &p_address.offset_))
     {
       block.text_.Clear();
-      block.cells_.clear();
+      ForgetNumbers(block);
       if (const auto binding = Binding(block, p_address); binding && !slots[binding].owns_)
       {
         slots[binding] = {};
@@ -2002,7 +2224,7 @@ void Engine::Store(State &p_state, const Instruction &p_op, Value p_address, int
   {
     // The write can land on any element.
     block.text_.Clear();
-    block.cells_.clear();
+    ForgetNumbers(block);
     for (const auto &[key, slot] : block.fields_)
     {
       if (!slots[slot].owns_)
@@ -2130,7 +2352,7 @@ void Engine::Opaque(State &p_state, const Instruction &p_op, int p_out)
   {
     if (block.family_ == Family::External || block.shared_)
     {
-      block.cells_.clear();
+      ForgetNumbers(block);
       block.text_.Clear();
     }
     if (block.shared_)
@@ -2160,7 +2382,18 @@ void Engine::Opaque(State &p_state, const Instruction &p_op, int p_out)
       Forget(p_state, frame.slots_[arg]);
     }
   }
-  slots[p_out] = Value{.predicate_ = p_state.next_predicate_++};
+  const auto result = p_state.next_predicate_++;
+  for (const auto arg : p_op.args_)
+  {
+    // A later check on the result can say something about the number passed in.
+    const auto &number = slots[frame.slots_[arg]];
+    auto &link = p_state.links_[result];
+    if (number.predicate_ && !number.target_)
+    {
+      (link.source_ ? link.other_ : link.source_) = number.predicate_;
+    }
+  }
+  slots[p_out] = Value{.predicate_ = result};
   if (p_op.origin_)
   {
     p_state.origins_[slots[p_out].predicate_] = p_op.origin_;
@@ -2213,11 +2446,6 @@ void Engine::Convert(State &p_state, const Instruction &p_op, int p_source, int 
   const auto a = slots[p_source];
   const auto bits = p_op.number_;
   const bool is_signed = p_op.text_ == "signed";
-  if (a.unknown_length_)
-  {
-    slots[p_out] = Value{.unknown_length_ = true};
-    return;
-  }
   if (a.integer_ && p_op.text_ == "bool")
   {
     slots[p_out] = Value{.integer_ = *a.integer_ != 0};
@@ -2330,11 +2558,6 @@ void Engine::Compound(State &p_state, const Instruction &p_op, int p_source, int
   const auto a = slots[p_source], other = slots[p_right];
   const auto left = a.target_ ? a.integer_ : Known(p_state, a);
   slots[p_out] = {};
-  if (a.unknown_length_ || other.unknown_length_)
-  {
-    slots[p_out].unknown_length_ = true;
-    return;
-  }
   const auto symbolic = [](const Value &p_value)
   {
     return p_value.predicate_ && !p_value.integer_ && !p_value.inverted_ && !p_value.target_ &&
@@ -2343,28 +2566,37 @@ void Engine::Compound(State &p_state, const Instruction &p_op, int p_source, int
   if (!left || !b)
   {
     const bool swapped =
-        left && (op == "+=" || op == "*=" || op == "&=" || op == "|=" || op == "^=");
+        left && (op == "+=" || op == "-=" || op == "*=" || op == "&=" || op == "|=" || op == "^=");
+    const auto name = swapped && op == "-=" ? std::string(kSubtractFrom) : op;
     const auto &number = swapped ? other : a;
     const auto constant = swapped ? left : b;
     if (!symbolic(number) || (!constant && !symbolic(other)))
     {
-      slots[p_out].predicate_ = p_state.next_predicate_++;
+      const auto key = p_state.next_predicate_++;
+      slots[p_out].predicate_ = key;
+      p_state.links_[key] = {Link::Kind::Opaque, a.predicate_, 0, {}, other.predicate_};
       return;
     }
     const auto key = constant
-                         ? Result(p_state, op, number.predicate_, *constant, p_op.domain_)
+                         ? Result(p_state, name, number.predicate_, *constant, p_op.domain_)
                          : Result(p_state, op + "?", a.predicate_, other.predicate_, p_op.domain_);
     slots[p_out].predicate_ = key;
-    if (const auto range =
-            constant ? Combine(op, Span(p_state, number.predicate_), *constant) : std::nullopt;
-        range)
+    const auto from = Span(p_state, number.predicate_);
+    if (const bool moves = op == "+=" || (op == "-=" && !swapped); moves && constant)
     {
-      const bool moves = op == "+=" || op == "-=";
+      const auto distance = op == "-=" ? -*constant : *constant;
+      const auto type = TypeRange(p_op.domain_);
+      p_state.domains_[key] = Both(type, Move(from, distance, type).value_or(type));
+      p_state.links_[key] = {Link::Kind::Shifted, number.predicate_, distance};
+    }
+    else if (const auto range = constant ? Combine(name, from, *constant) : std::nullopt; range)
+    {
       p_state.domains_[key] = *range;
-      p_state.links_[key] = {moves ? Link::Kind::Shifted : Link::Kind::Tainted, number.predicate_,
-                             op == "-=" ? -*constant
-                             : moves    ? *constant
-                                        : 0};
+      p_state.links_[key] = {Link::Kind::Computed, number.predicate_, *constant, name};
+    }
+    else
+    {
+      p_state.links_[key] = {Link::Kind::Opaque, number.predicate_, 0, {}, other.predicate_};
     }
     return;
   }
@@ -2374,7 +2606,11 @@ void Engine::Compound(State &p_state, const Instruction &p_op, int p_source, int
   }
   const auto n = *left;
   auto &result = slots[p_out].integer_;
-  if (op == "+=")
+  if (op == kMagnitude)
+  {
+    result = n < 0 ? -n : n;
+  }
+  else if (op == "+=")
   {
     result = n + *b;
   }
@@ -2433,6 +2669,9 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
         std::format("{}:{} {} {}", p_op.at_.line_, p_op.at_.column_, p_op.text_,
                     a.target_ ? p_state.memory_[a.target_].history_.front().at_.line_ : 0));
   }
+  const bool computes = p_op.op_ == Op::Test || p_op.op_ == Op::Convert ||
+                        p_op.op_ == Op::Compound || p_op.op_ == Op::Multiply || p_op.op_ == Op::Add;
+  const bool from_length = computes && (a.unknown_length_ || p_state.slots_[right].unknown_length_);
   switch (p_op.op_)
   {
   case Op::Bind:
@@ -2510,7 +2749,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     else
     {
       block.text_.Clear();
-      block.cells_.clear();
+      ForgetNumbers(block);
     }
     const auto binding = Binding(block, a);
     if (right && binding && p_op.bytes_ &&
@@ -2670,6 +2909,11 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
   }
   case Op::Unknown:
     slots[out] = Value{.predicate_ = p_state.next_predicate_++};
+    if (p_op.text_ == "length")
+    {
+      Materialize(p_state, source, p_op.at_);
+      Measured(p_state, slots[source], 0, out);
+    }
     if (p_op.text_ == "input")
     {
       p_state.inputs_.insert(slots[out].predicate_);
@@ -2719,7 +2963,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
         if (const auto range = Combine("*=", Span(p_state, number.predicate_), constant); range)
         {
           p_state.domains_[key] = *range;
-          p_state.links_[key] = {Link::Kind::Tainted, number.predicate_, 0};
+          p_state.links_[key] = {Link::Kind::Computed, number.predicate_, constant, "*="};
         }
         slots[out].predicate_ = key;
       }
@@ -2778,7 +3022,8 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     break;
   case Op::Length:
   {
-    const auto length = Measure(p_state, a, p_op.bytes_, p_op.at_);
+    Materialize(p_state, source, p_op.at_);
+    const auto length = Measure(p_state, slots[source], p_op.bytes_, p_op.at_);
     if (!p_op.out_)
     {
       break;
@@ -2791,6 +3036,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     else
     {
       slots[out].unknown_length_ = true;
+      Measured(p_state, slots[source], p_op.bytes_, out);
       // A missing terminator was already reported, unless the bounds are unsure.
       if (!length.unterminated_ || p_state.uncertain_bounds_)
       {
@@ -2841,8 +3087,12 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
         p_state.conditions_[result.predicate_] = !*zero;
         p_state.contents_.insert(result.predicate_);
       }
-      ForgetCells(block, address.offset_, address.offset_ + p_op.bytes_);
+      ReplaceCells(block, address.offset_, address.offset_ + p_op.bytes_);
       block.cells_[address.offset_] = {p_op.bytes_, result};
+      if (p_op.bytes_ == 1 && !result.integer_)
+      {
+        p_state.characters_.insert(result.predicate_);
+      }
     }
     slots[out] = result;
     break;
@@ -3001,11 +3251,7 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     Test(p_state, p_op, out, source, right);
     break;
   case Op::Add:
-    if (a.unknown_length_)
-    {
-      slots[out] = a;
-    }
-    else if (const auto number = a.target_ ? a.integer_ : Known(p_state, a); number)
+    if (const auto number = a.target_ ? a.integer_ : Known(p_state, a); number)
     {
       slots[out] = Value{.integer_ = *number + p_op.number_};
     }
@@ -3013,17 +3259,17 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       // Transfer previously tested equalities through a constant translation.
       const auto type = TypeRange(p_op.domain_);
-      const auto moved = Shift(Span(p_state, a.predicate_), p_op.number_);
+      const auto moved = Move(Span(p_state, a.predicate_), p_op.number_, type);
       const auto key = Result(p_state, "+=", a.predicate_, p_op.number_, p_op.domain_);
       slots[out] = Value{.predicate_ = key};
       p_state.links_[key] = {Link::Kind::Shifted, a.predicate_, p_op.number_};
       p_state.domains_[key] = type;
-      if (type.low_ < 0 || Inside(moved, type))
+      if (moved)
       {
-        p_state.domains_[key] = Both(type, moved);
+        p_state.domains_[key] = Both(type, *moved);
         if (p_state.intervals_.contains(a.predicate_))
         {
-          p_state.intervals_[key] = Both(type, moved);
+          p_state.intervals_[key] = Both(type, *moved);
         }
       }
       for (auto it = p_state.cases_.lower_bound({a.predicate_, INT32_MIN});
@@ -3068,6 +3314,10 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     Gap(p_state, p_op.text_);
     p_state.stop_ |= p_op.number_ != 0;
     break;
+  }
+  if (from_length)
+  {
+    p_state.slots_[out].unknown_length_ = true;
   }
 }
 Report Engine::Run(int p_entry)

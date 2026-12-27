@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string>
 void Observe(int);
 void ScalarLeak()
 {
@@ -1623,3 +1624,109 @@ void GrowWhenFull(int p_count, int p_capacity)
   data[8] = 1;
   delete[] data;
 } // partial:symbolic comparison
+int CopyThroughSmallBuffer(const char *p_text)
+{
+  char local[8];
+  char *buffer = local;
+  std::size_t length = std::strlen(p_text);
+  if (length >= sizeof local)
+  {
+    buffer = static_cast<char *>(std::malloc(length + 1));
+    if (!buffer)
+    {
+      return 0;
+    }
+  }
+  std::memcpy(buffer, p_text, length + 1);
+  int first = buffer[0];
+  if (length >= sizeof local)
+  {
+    std::free(buffer);
+  }
+  return first;
+} // partial:unknown string length
+void ReleaseOnSameSize(const std::string &p_text)
+{
+  int *value = nullptr;
+  if (p_text.size() > 3)
+  {
+    value = new int(1);
+  }
+  if (p_text.size() > 3)
+  {
+    delete value;
+  }
+} // ok
+void LeakOnLongText(const std::string &p_text)
+{
+  int *value = new int(1);
+  if (p_text.size() > 3)
+  {
+    return;
+  }
+  delete value;
+} // CC006
+int IndexCheckedQuotient(const char *p_text)
+{
+  int data[64] = {};
+  unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index / 8 < 8 ? data[index] : 0;
+} // ok
+int IndexLooseQuotient(const char *p_text)
+{
+  int data[63] = {};
+  unsigned index = std::strtoul(p_text, nullptr, 10);
+  return index / 8 < 8 ? data[index] : 0;
+} // CC009
+int IndexCheckedMask(const char *p_text)
+{
+  int data[128] = {};
+  int index = std::atoi(p_text);
+  return index & ~0x7f ? 0 : data[index];
+} // ok
+int IndexCheckedBytes(const char *p_text)
+{
+  int data[8] = {};
+  int count = std::atoi(p_text);
+  if (count <= 0 || count * sizeof(int) > sizeof data)
+  {
+    return 0;
+  }
+  return data[count - 1];
+} // ok
+int IndexComputedBeforeCheck(const char *p_text)
+{
+  int data[4] = {};
+  int index = std::atoi(p_text);
+  int row = index / 8;
+  int last = index * 3;
+  if (index < 0 || index >= 32)
+  {
+    return 0;
+  }
+  return data[row] + (index < 2 ? data[last] : 0);
+} // ok
+int IndexWrappedCheck(const char *p_text)
+{
+  int data[4] = {};
+  std::size_t index = std::strtoul(p_text, nullptr, 10);
+  return index + 1 < 5 ? data[index] : 0;
+} // CC009
+int IndexMagnitude(const char *p_text)
+{
+  int data[4] = {};
+  int index = std::atoi(p_text);
+  return std::abs(index) < 4 ? data[index] : 0;
+} // CC009
+void ReleaseOnShiftedFlag(unsigned p_flags)
+{
+  int *value = nullptr;
+  if (p_flags & 4)
+  {
+    value = new int(1);
+  }
+  if ((p_flags >> 2) & 1)
+  {
+    delete value;
+  }
+} // partial:related conditions

@@ -1613,6 +1613,11 @@ Slot Lower::Binary(const BinaryOperator &p_expr)
         !references_.contains(left))
     {
       Assign(left, right, rhs, Classify(lhs->getType()), at);
+      if (const auto *field = lhs->getSourceBitField())
+      {
+        Convert(left, left, lhs->getType(), at);
+        fn_->code_.back().number_ = static_cast<int>(field->getBitWidthValue());
+      }
     }
     else
     {
@@ -2573,7 +2578,7 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       const auto dest = Strip(p_call.getArg(0))->getType();
       const auto src = Strip(p_call.getArg(1))->getType();
       if (!fill && dest->isPointerType() && dest->getPointeeType()->isPointerType() &&
-          context_->hasSameUnqualifiedType(dest, src))
+          src->isPointerType() && src->getPointeeType()->isPointerType())
       {
         write.b_ = second;
         write.bytes_ = Bytes(dest->getPointeeType());
@@ -2755,9 +2760,21 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind)
       {
         return Use(receiver, at, p_bind);
       }
-      if (name == "size" || name == "empty" || name == "length")
+      if (name == "size" || name == "length")
       {
-        return Unknown(at);
+        const auto out = Fresh();
+        Emit(Op::Unknown, at, out, receiver).text_ = "length";
+        return out;
+      }
+      if (name == "empty")
+      {
+        const auto length = Fresh();
+        const auto out = Fresh();
+        Emit(Op::Unknown, at, length, receiver).text_ = "length";
+        auto &op = Emit(Op::Test, at, out, length);
+        op.text_ = "==";
+        op.number_ = 0;
+        return out;
       }
     }
     if (object->getType()->isPointerType() || owner_type == Kind::Plain)
@@ -3040,6 +3057,17 @@ std::optional<Slot> Lower::LibraryCall(const CallExpr &p_call, const std::vector
     }
     return out;
   };
+  if (const auto name = LibraryName(*callee);
+      p_args.size() == 1 && (name == "abs" || name == "labs" || name == "llabs"))
+  {
+    const auto zero = Fresh();
+    Emit(Op::Constant, at, zero);
+    const auto out = Fresh();
+    auto &op = Emit(Op::Compound, at, out, p_args[0], zero);
+    op.text_ = "abs";
+    op.domain_ = Domain(p_call.getArg(0)->getType());
+    return out;
+  }
   const auto *rule = FindLibraryRule(LibraryName(*callee));
   if (!rule || rule->arguments_.size() < p_args.size())
   {

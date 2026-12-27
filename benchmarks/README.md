@@ -92,10 +92,9 @@ the length of a `std::string` is not modelled.
 
 ## Memory sweep
 
-`python3 benchmarks/memory_sweep.py` generates 27,272 functions and compares the
-verdicts with AddressSanitizer and the array bounds check. It takes about two
-minutes, or about one when `--group lifetime text search shared parts` and
-`--group input index` run side by side. Run it after changing the engine, the
+`python3 benchmarks/memory_sweep.py` generates 31,833 functions and compares the
+verdicts with AddressSanitizer and the array bounds check. It takes up to
+five minutes. `--group` splits it into parts that can run side by side. Run it after changing the engine, the
 frontend or the library tables. A false alarm or a silent miss fails the run.
 
 An index with an unknown value is counted as `unproven index`, because nothing
@@ -103,9 +102,12 @@ says that a bad value occurs. The `ABSENT` list drops 128 programs whose search
 never succeeds and whose only defect sits behind a successful one. The runtime
 cannot confirm a defect in code that never runs.
 
-The `input`, `search`, `shared` and `parts` groups were added after a review
-found false alarms on checked input, on pointers returned by searches, on global
-arrays and on destroyed members. The first version had no group for them.
+The `input`, `search`, `shared`, `parts` and `checks` groups were added after two
+reviews found false alarms that the first version had no group for. `checks`
+allocates after one check on a number or a length and releases after another. A
+leak that depends on two checks the analyzer cannot relate counts as
+`unsupported defect`: 1,070 of its 1,637 leaks do, because reporting them all
+also gave 399 false alarms.
 
 ## Race pairs
 

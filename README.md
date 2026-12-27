@@ -48,6 +48,8 @@ A loop with an unknown condition runs three times and then leaves, which
 records a `loop unrolling` gap. A switch covering all named enumerators can still receive an unnamed
 value. If only that possibility leads to a leak, CppCatch records an
 `unnamed enum value` gap. Skipped functions have no memory verdict.
+Two checks on one number or text can exclude each other in a way that the analyzer
+cannot follow. It then reports no leak and records a `related conditions` gap.
 A `catch` block entered from an unknown call is not explored, which records an
 `exception handler` gap. Throws written in the visible code are followed.
 A defect inside a helper that received an object already in a bad state is
@@ -66,10 +68,13 @@ the target preserves the pointer value when copying it. C++ leaves that
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,
 including C string, formatting and scanning calls whose text length is known.
-Forming a one-past address is allowed. An index read from outside the program
-is reported when a check leaves values that are out of range. Other unknown
-sizes and indices, such as a parameter, a sum of two inputs or the length of a
-`std::string`, can go unchecked even in a completed function.
+Forming a one-past address is allowed. An index that comes from outside the
+program through `atoi`, `strtol` and their relatives, or through a number read
+by `scanf`, is reported when a check leaves values that are out of range. Other
+unknown sizes and indices can go unchecked even in a completed function. That
+includes parameters, a sum of two inputs, the length of a `std::string` and
+results of `getchar`, `read`, `fread` and `snprintf` with `%s`. A check that the
+analyzer cannot turn into a range, such as a mask, counts as a sufficient check.
 A path that depends on how two unknown numbers relate gets no CC009, because a
 buffer size and an index from it may never occur together. The function is `partial`.
 
