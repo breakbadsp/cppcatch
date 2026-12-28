@@ -87,8 +87,8 @@ same defect under another code and does not count as a hit.
 The sample was written without access to the analyzer or its tests. The first
 result was 39 of 60 defects with 2 false alarms, against 23 with 2 false alarms
 before Phase 4. Some of its cases then guided fixes, so later results say
-nothing about unseen code. `NameCopiedToHeap` is a known silent miss, because
-the length of a `std::string` is not modelled.
+nothing about unseen code. `NameCopiedToHeap` checks that the length of a
+literal-initialized `std::string` excludes the terminator copied by `strcpy`.
 
 ## Memory sweep
 

@@ -76,6 +76,8 @@ struct Storage
   int written_{};
   bool heap_destructor_{};
   int binding_{};
+  int element_bytes_{};
+  std::int64_t capacity_{};
   std::optional<std::int64_t> bytes_{};
 };
 struct Forks
@@ -331,6 +333,7 @@ private:
   void CopyBytes(State &p_state, const Value &p_to, const Value &p_from, std::int64_t p_bytes);
   bool CopyPointers(State &p_state, const Value &p_to, const Value &p_from, int p_width,
                     std::int64_t p_bytes);
+  void Vector(State &p_state, const Instruction &p_op, int p_source, int p_right, int p_out);
   void Queue(State p_state);
   void Enter(State &p_state, int p_id, int p_destination, const std::vector<int> &p_args);
   void Execute(State &p_state, const Instruction &p_op);
@@ -2324,6 +2327,100 @@ void Engine::Arithmetic(State &p_state, const Instruction &p_op, int p_left, int
   }
   slots[p_out] = Value{.predicate_ = result};
 }
+void Engine::Vector(State &p_state, const Instruction &p_op, int p_source, int p_right, int p_out)
+{
+  auto &slots = p_state.slots_;
+  const auto &op = p_op.text_;
+  const bool init = op == "init";
+  const int id = init ? 0 : slots[p_source].target_;
+  auto &block = p_state.memory_[id];
+  if (!init && (!block.element_bytes_ || block.ended_ || block.unknown_ || !block.bytes_))
+  {
+    return Abandon(p_state, "unknown vector storage");
+  }
+  const int width = init ? p_op.bytes_ : block.element_bytes_;
+  const auto size = init ? 0 : *block.bytes_ / width;
+  const auto capacity = init ? 0 : block.capacity_;
+  if (op == "size" || op == "empty" || op == "capacity")
+  {
+    slots[p_out] = Value{.integer_ = op == "size" ? size : op == "empty" ? !size : capacity};
+    return;
+  }
+  const auto count = p_right ? Known(p_state, slots[p_right]) : std::optional<std::int64_t>(0);
+  if (op == "data" || op == "front" || op == "back" || op == "index")
+  {
+    const auto index = op == "back" ? size - 1 : count.value_or(0);
+    if (!count || index < INT32_MIN || index > INT32_MAX)
+    {
+      return Abandon(p_state, "unknown vector index");
+    }
+    slots[p_out] = op == "data" && !capacity ? Value{.integer_ = 0}
+                                             : Value{.target_ = id, .offset_ = index * width};
+    return;
+  }
+  const bool append = op == "push_back";
+  if (!append && (!count || *count < 0 || *count > INT32_MAX))
+  {
+    return Abandon(p_state, "unknown vector extent");
+  }
+  const auto next = append ? size + 1 : op == "reserve" ? size : *count;
+  if (next > INT32_MAX || (next && next < size))
+  {
+    return Abandon(p_state, "unsupported vector resize");
+  }
+  // libstdc++ reserves exactly the requested count. Growth adds the larger
+  // of the old size and the insertion count. Size alone bounds live elements.
+  const auto required = op == "reserve" ? *count : next;
+  const bool replace = init || required > capacity || (size && !next);
+  if (replace)
+  {
+    const auto new_capacity = init || op == "reserve" ? required
+                              : required > capacity   ? std::max(required, 2 * size)
+                                                      : capacity;
+    const auto target = static_cast<int>(p_state.memory_.size());
+    Storage fresh{.family_ = Family::Stack,
+                  .history_ = {{p_op.at_, "vector storage acquired here"}},
+                  .born_ = p_state.step_,
+                  .element_bytes_ = width,
+                  .capacity_ = new_capacity};
+    if (!init)
+    {
+      block.ended_ = true;
+      block.died_ = p_state.step_;
+      Remember(block, p_op.at_,
+               required > capacity ? "vector storage reallocated" : "vector elements destroyed");
+      if (next)
+      {
+        fresh.cells_ = std::move(block.cells_);
+        fresh.text_ = std::move(block.text_);
+      }
+    }
+    p_state.memory_.push_back(std::move(fresh));
+    slots[init ? p_out : p_source] = Value{.target_ = target};
+  }
+  auto &live = p_state.memory_[slots[init ? p_out : p_source].target_];
+  live.bytes_ = next * width;
+  if (next > size)
+  {
+    live.lengths_.clear();
+    const auto &frame = p_state.frames_.back();
+    const auto &args = p_op.args_;
+    if (args.empty() || (args.size() == 1 && slots[frame.slots_[args.front()]].integer_ == 0))
+    {
+      live.text_.Zero(size * width, next * width);
+      return;
+    }
+    if (next - size > kListedElements)
+    {
+      return Abandon(p_state, "large vector fill");
+    }
+    for (auto i = size; i < next; ++i)
+    {
+      const auto &value = slots[frame.slots_[args[args.size() == 1 ? 0 : i]]];
+      live.cells_[i * width] = {width, value};
+    }
+  }
+}
 void Engine::Execute(State &p_state, const Instruction &p_op)
 {
   auto &frame = p_state.frames_.back();
@@ -2586,6 +2683,13 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     {
       const auto size = Size(p_state, source, p_op.kind_, p_op.at_);
       slots[out].predicate_ = size;
+      if (p_op.kind_ == Kind::String)
+      {
+        if (const auto exact = Known(p_state, slots[out]))
+        {
+          slots[out] = Value{.integer_ = *exact};
+        }
+      }
     }
     if (p_op.text_ == "input")
     {
@@ -2793,6 +2897,9 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     slots[out] = result;
     break;
   }
+  case Op::Vector:
+    Vector(p_state, p_op, source, right, out);
+    break;
   case Op::View:
     View(p_state, p_op, source, right, out);
     break;
@@ -2801,7 +2908,13 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
     const auto size = Size(p_state, right, p_op.kind_, p_op.at_);
     if (a.target_)
     {
-      p_state.memory_[a.target_].lengths_[{a.offset_, 0}] = size;
+      auto &target = p_state.memory_[a.target_];
+      target.lengths_[{a.offset_, 0}] = size;
+      const auto &from = slots[right];
+      if (from.target_ && !from.drifts_ && !from.offset_ && !a.offset_)
+      {
+        target.text_ = p_state.memory_[from.target_].text_;
+      }
     }
     break;
   }

@@ -7,6 +7,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <vector>
 void Observe(int);
 void ScalarLeak()
 {
@@ -2649,3 +2650,278 @@ int RetainedNullOwner()
   delete raw;
   return DropsLastOwner(owner) ? *raw : 0;
 } // ok
+void AppendReading(std::vector<int> &p_values)
+{
+  p_values.push_back(3);
+} // skipped:unknown vector storage
+int AcrossAppend()
+{
+  std::vector<int> values{1, 2};
+  int &first = values.front();
+  AppendReading(values);
+  return first;
+} // CC001
+int AcrossReservedAppend()
+{
+  std::vector<int> values{1, 2};
+  values.reserve(3);
+  int &first = values.front();
+  AppendReading(values);
+  return first;
+} // ok
+int AcrossReserve()
+{
+  std::vector<long> values(2, 1);
+  auto *last = &values[1];
+  auto &alias = values;
+  alias.reserve(values.capacity() + 1);
+  return *last;
+} // CC001
+int ReserveUnchanged()
+{
+  std::vector<long> values(2, 1);
+  auto *last = &values[1];
+  values.reserve(values.capacity());
+  return *last;
+} // ok
+int AcrossResize()
+{
+  std::vector<int> values(1);
+  auto *raw = values.data();
+  values.resize(2);
+  return *raw;
+} // CC001
+int AfterResize()
+{
+  std::vector<int> values(1);
+  values.resize(2);
+  auto *raw = values.data();
+  return raw[1];
+} // ok
+int AfterClear()
+{
+  std::vector<int> values{3};
+  int &last = values.back();
+  values.clear();
+  return last;
+} // CC001
+int RefreshedAfterClear()
+{
+  std::vector<int> values{3};
+  values.clear();
+  values.push_back(4);
+  return values.back();
+} // ok
+int AfterVectorScope()
+{
+  int *raw;
+  {
+    std::vector<int> values(1);
+    raw = values.data();
+  }
+  return *raw;
+} // CC001
+int OutsideSize()
+{
+  std::vector<int> values;
+  values.reserve(4);
+  values.push_back(1);
+  return values[1];
+} // CC009
+int LastLiveElement()
+{
+  std::vector<int> values;
+  values.reserve(4);
+  values.push_back(1);
+  return values[values.size() - 1];
+} // ok
+int EndOfVector()
+{
+  std::vector<int> values{1, 2};
+  return *(values.data() + values.size());
+} // CC009
+int UnknownPosition(unsigned p_index)
+{
+  std::vector<int> values{1, 2};
+  return values[p_index];
+} // skipped:unknown vector index
+void PackedBits()
+{
+  std::vector<bool> values(2);
+} // skipped:unsupported vector element or allocator
+void MissingTerminator()
+{
+  const std::string name = "gateway";
+  auto *dest = new char[name.size()];
+  std::strcpy(dest, name.c_str());
+  delete[] dest;
+} // CC009
+void SpaceForTerminator()
+{
+  const std::string name = "gateway";
+  auto *dest = new char[name.size() + 1];
+  std::strcpy(dest, name.c_str());
+  delete[] dest;
+} // ok
+int ConditionalGrowth()
+{
+  std::vector<int> values{1, 2};
+  auto *first = values.data();
+  if (values.back() == 2)
+  {
+    values.push_back(3);
+  }
+  return *first;
+} // CC001
+int SkippedGrowth()
+{
+  std::vector<int> values{1, 2};
+  auto *first = values.data();
+  if (values.back() == 1)
+  {
+    values.push_back(3);
+  }
+  return *first;
+} // ok
+int UpdateWithinCapacity()
+{
+  std::vector<int> values(2, 4);
+  values.reserve(4);
+  auto *first = values.data();
+  values.push_back(7);
+  *first += 2;
+  if (values[0] != 6 || values.back() != 7)
+  {
+    values.reserve(10);
+  }
+  return *first;
+} // ok
+int ShrinkWithLivePrefix()
+{
+  std::vector<int> values(3);
+  values.resize(2);
+  return values[0];
+} // skipped:unsupported vector resize
+int EmptyVectorData()
+{
+  std::vector<int> values;
+  return values.data() ? *values.data() : 0;
+} // ok
+int GrowthAfterIncrement()
+{
+  std::vector<int> values{1};
+  auto *first = values.data();
+  ++values[0];
+  if (values.front() == 2)
+  {
+    values.push_back(3);
+  }
+  return *first;
+} // CC001
+int UpdateBeforeGrowth()
+{
+  std::vector<int> values{1};
+  auto *first = values.data();
+  values.back() += 2;
+  if (values[0] == 1)
+  {
+    values.push_back(3);
+  }
+  return *first;
+} // ok
+void SetReading(int &p_value)
+{
+  p_value = 2;
+} // ok
+void WriteElementThroughHelper()
+{
+  std::vector<int> values{1};
+  SetReading(values[0]);
+} // skipped:indirect mutable argument
+int PrefixReference()
+{
+  std::vector<int> values{1};
+  int &first = ++values.front();
+  values.push_back(3);
+  return first;
+} // CC001
+int CompoundReference()
+{
+  std::vector<int> values{1};
+  int &first = (values[0] += 2);
+  values.push_back(3);
+  return first;
+} // CC001
+int AssignmentReference()
+{
+  std::vector<int> values{1};
+  int &first = (values.back() = 2);
+  values.push_back(3);
+  return first;
+} // CC001
+int AddressOfContainer()
+{
+  std::vector<int> values{1};
+  auto *container = &values;
+  values.push_back(2);
+  return container->size();
+} // skipped:address of vector object
+int SequencedVectorElements()
+{
+  int x = 1;
+  std::vector<int> values{x, ++x};
+  return values[values[0]];
+} // ok
+int LargeZeroFill()
+{
+  std::vector<int> values(65);
+  auto *first = values.data();
+  if (values.back())
+  {
+    values.reserve(66);
+  }
+  return *first;
+} // ok
+int LargeZeroFillGrowth()
+{
+  std::vector<int> values(1);
+  values.resize(100);
+  auto *first = values.data();
+  if (!values.back())
+  {
+    values.reserve(101);
+  }
+  return *first;
+} // CC001
+int LargeNonzeroFill()
+{
+  std::vector<int> values(100, 7);
+  return values.back();
+} // skipped:large vector fill
+int IndexedAssignmentReference()
+{
+  std::vector<int> values{1};
+  int &first = (values.data()[0] = 2);
+  values.push_back(3);
+  return first;
+} // CC001
+int CastElementCopy()
+{
+  std::vector<int> values{1};
+  const int &copy = static_cast<int>(values.front());
+  values.push_back(2);
+  return copy;
+} // ok
+int SelectedElementReference()
+{
+  std::vector<int> values{1};
+  int &selected = true ? values.front() : values.back();
+  values.push_back(2);
+  return selected;
+} // CC001
+int ReadBoundElement()
+{
+  std::vector<int> values{1};
+  const int &past = values.data()[1];
+  return past;
+} // CC009

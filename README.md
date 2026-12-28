@@ -70,6 +70,18 @@ access can yield CC001 and a second release can yield CC003. This assumes
 the target preserves the pointer value when copying it. C++ leaves that
 [copy implementation-defined](https://eel.is/c++draft/basic.compound).
 
+For local `std::vector` objects with arithmetic elements and the default
+allocator, CppCatch follows pointers and references through direct helper
+calls. Reallocation, clearing the vector and scope exit invalidate old
+elements. A visible helper reads a const scalar reference at the point of use,
+so a reallocation inside the helper can invalidate its argument. The model
+uses libstdc++ growth rules for `push_back`, `resize`
+and `reserve`. Appending within capacity preserves existing elements.
+Only live elements count toward the bounds. Packed booleans, nonzero
+shrinks, unknown indices, copies, moves, taking the vector object's address,
+indirect mutable arguments and nonzero fills over 64 elements can prevent
+a verdict.
+
 **CC009** reports a read or write outside a known allocation. It compares the
 byte offset and access width with the size of a modeled array or allocation,
 including C string, formatting and scanning calls whose text length is known.
@@ -80,7 +92,7 @@ same holds for a pointer offset and for the size of a `memset`, `memcpy` or
 `strncpy`. Checks follow C++ arithmetic, including wraparound and conversions,
 and a report needs one value that passes every check on its path. Other
 unknown sizes and indices can go unchecked even in a completed function. That
-includes parameters, the length of a `std::string` and results of `getchar`,
+includes parameters, string lengths without a known narrow literal and results of `getchar`,
 `read`, `fread` and `snprintf` with `%s`. A path that depends on how two unknown
 numbers relate, or an index computed from an input and another unknown number,
 gets no CC009. The function is `partial`. Some integer comparisons survive
@@ -91,12 +103,17 @@ instead end with a `related conditions` gap.
 **CC010** reports a possible race with both access locations and the worker
 launch sites. It looks for overlapping accesses to the same scalar or field
 with at least one write and no common known mutex. The supported subset
-includes straight-line `std::thread` and `std::jthread` workers, simple lambdas,
+includes `std::thread` and `std::jthread` workers, simple lambdas,
 visible function workers, local aliases, explicit joins, scoped jthread joins,
 `std::mutex` and common RAII guards. Atomic-only operations are excluded.
 Visible straight-line helpers and non-virtual member functions are followed with
 the caller's thread and held locks, and a finding inside one is reported at the
 outermost call. Fields and constant-index array elements are separate locations.
+A literal condition or a local boolean initialized with a literal and never
+written in the trace selects a single branch. A counted `for` loop can visit
+up to 64 iterations with a nonnegative `int` counter, literal bounds, a
+strict upper bound and unit increments. The body can use the counter as a
+direct array index. Each iteration retains its own access and lock history.
 For local `make_shared` and `make_unique` results created before the first
 launch in the outer scope, CC010 follows dereferences, fields, `get()` aliases
 and shared copies, including by-value captures. This covers arithmetic values
@@ -107,7 +124,7 @@ Inspect `race_coverage` separately. A recognized launch gets `checked` or
 `unsupported` and a reason. An absent entry means no launch was recognized.
 Unresolved aliases between reference parameters, unmodeled destructors,
 dynamic local static initialization, unknown synchronization, mixed atomics
-and ordinary accesses, detached workers, branches and loops, recursive or
+and ordinary accesses, detached workers, unresolved control flow, recursive or
 virtual helpers, variable array indices, nested structs and containers can
 prevent a verdict. Race analysis does not
 cover general happens-before relationships, thread pools or cross-file calls.

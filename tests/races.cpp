@@ -1453,3 +1453,241 @@ void AccessorWithEffects()
   auto *raw = object.modify();
   ++*raw;
 } // partial:unsupported helper result
+void EnabledWorker()
+{
+  int x{};
+  bool ready = true;
+  std::jthread worker(
+      [&]
+      {
+        if (ready)
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // CC010
+void DisabledWorker()
+{
+  int x{};
+  bool ready = false;
+  std::jthread worker(
+      [&]
+      {
+        if (ready)
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // ok
+void JoinedBranch()
+{
+  int x{};
+  bool ready = true;
+  std::jthread worker(
+      [&]
+      {
+        if (ready)
+        {
+          ++x;
+        }
+      });
+  worker.join();
+  ++x;
+} // ok
+void ElseWorker()
+{
+  int x{}, y{};
+  std::jthread worker(
+      [&]
+      {
+        if (false)
+        {
+          ++y;
+        }
+        else
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // CC010
+void SkippedArm()
+{
+  int x{}, y{};
+  std::jthread worker(
+      [&]
+      {
+        if (false)
+        {
+          ++y;
+        }
+        else
+        {
+          ++x;
+        }
+      });
+  ++y;
+} // ok
+void FlagChanged()
+{
+  int x{};
+  bool ready = false;
+  ready = true;
+  std::jthread worker(
+      [&]
+      {
+        if (ready)
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // partial:thread control flow
+void CountedWorker()
+{
+  int x{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 0; i < 2; ++i)
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // CC010
+void EmptyLoop()
+{
+  int x{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 2; i < 2; ++i)
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // ok
+void LaterIteration()
+{
+  int values[3]{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 0; i < 2; ++i)
+        {
+          ++values[i];
+        }
+      });
+  ++values[1];
+} // CC010
+void OutsideIterations()
+{
+  int values[3]{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 0; i < 2; ++i)
+        {
+          ++values[i];
+        }
+      });
+  ++values[2];
+} // ok
+void GuardedIterations()
+{
+  int x{};
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 0; i < 2; ++i)
+        {
+          std::lock_guard lock(mutex);
+          ++x;
+        }
+      });
+  std::lock_guard lock(mutex);
+  ++x;
+} // ok
+void MutatedCounter()
+{
+  int x{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 0; i < 4; ++i)
+        {
+          ++i;
+          ++x;
+        }
+      });
+  ++x;
+} // partial:thread control flow
+void ChangedAfterLaunch()
+{
+  int x{};
+  bool ready = false;
+  std::jthread worker(
+      [&]
+      {
+        if (ready)
+        {
+          ++x;
+        }
+      });
+  ready = true;
+  ++x;
+} // partial:thread control flow
+void JoinedIterations()
+{
+  int x{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 1; i < 3; i++)
+        {
+          ++x;
+        }
+      });
+  worker.join();
+  ++x;
+} // ok
+void OffsetIterations()
+{
+  int values[3]{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 1; i < 3; i++)
+        {
+          ++values[i];
+        }
+      });
+  ++values[0];
+} // ok
+void ParentIterations()
+{
+  int values[3]{};
+  std::jthread worker([&] { ++values[2]; });
+  for (int i = 1; i < 3; ++i)
+  {
+    ++values[i];
+  }
+} // CC010
+void OverBudgetLoop()
+{
+  int x{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 0; i < 65; ++i)
+        {
+          ++x;
+        }
+      });
+  ++x;
+} // partial:thread control flow
