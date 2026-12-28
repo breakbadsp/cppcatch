@@ -2116,3 +2116,81 @@ void MapUnknownKey(const std::string &p_key)
   std::jthread worker([&] { ++counts[p_key]; });
   auto n = counts.size();
 } // partial:unknown map key
+void MapWorkerReadsBeforeLock()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        auto n = counts.size();
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  std::lock_guard lock(mutex);
+  ++counts["x"];
+} // partial:unordered map insertion
+void MapParentReadsAfterLock()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  {
+    std::lock_guard lock(mutex);
+    ++counts["x"];
+  }
+  auto n = counts.size();
+} // partial:unordered map insertion
+void MapAfterJoin()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  worker.join();
+  std::lock_guard lock(mutex);
+  ++counts["x"];
+  auto n = counts.size();
+} // ok
+std::atomic<int> counters[2]{};
+void RelaxedReceiverRead()
+{
+  int index{};
+  std::jthread worker([&] { counters[index].fetch_add(1, std::memory_order_relaxed); });
+  index = 1;
+} // CC010
+void RelaxedReceiverJoined()
+{
+  int index{};
+  std::jthread worker([&] { counters[index].fetch_add(1, std::memory_order_relaxed); });
+  worker.join();
+  index = 1;
+} // ok
+void UnorderedInsertionAndSize()
+{
+  std::map<std::string, int> counts;
+  std::mutex a, b;
+  std::jthread first(
+      [&]
+      {
+        std::scoped_lock lock(a, b);
+        ++counts["x"];
+      });
+  std::jthread second(
+      [&]
+      {
+        std::lock_guard lock(a);
+        ++counts["x"];
+      });
+  std::lock_guard lock(b);
+  auto n = counts.size();
+} // partial:unordered map insertion

@@ -171,7 +171,13 @@ private:
   };
   std::map<const VarDecl *, Sequence> sequences_;
   // A map's structure and the mapped values are separate memory locations.
-  std::map<const VarDecl *, std::map<std::string, size_t>> maps_;
+  struct MapEntry
+  {
+    size_t index_;
+    int worker_;
+    std::set<int> locks_;
+  };
+  std::map<const VarDecl *, std::map<std::string, MapEntry>> maps_;
   bool SequenceLocal(const VarDecl &p_var, ExprPtr p_init);
   Object Subscript(const Lane &p_lane, const CXXOperatorCallExpr &p_op);
   bool Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init);
@@ -520,9 +526,21 @@ Object Builder::Subscript(const Lane &p_lane, const CXXOperatorCallExpr &p_op)
       return {};
     }
     auto &keys = map->second;
-    const auto [entry, inserted] = keys.try_emplace(text->getBytes().str(), keys.size());
+    const auto [entry, inserted] =
+        keys.try_emplace(text->getBytes().str(), keys.size(), p_lane.id_, p_lane.locks_);
+    const auto &first = entry->second;
+    // A worker is visited at launch, but a competing guarded subscript may
+    // actually insert first. Then neither site is a definite structure write.
+    // Without a common lock, the two subscripts already race on the structure.
+    if (first.worker_ && first.worker_ != p_lane.id_ && !trace_.workers_[first.worker_].join_ &&
+        std::ranges::any_of(first.locks_,
+                            [&](int p_lock) { return p_lane.locks_.contains(p_lock); }))
+    {
+      Gap("unordered map insertion");
+      return {};
+    }
     Record(p_lane, key, p_op.getExprLoc(), inserted);
-    key.index_ = entry->second;
+    key.index_ = first.index_;
     return key;
   }
   if (seq == sequences_.end() || key.field_ || key.index_ || index->isValueDependent())
@@ -1156,8 +1174,9 @@ void Builder::Method(Lane &p_lane, const CXXMemberCallExpr &p_call, int p_depth)
   }
   if (type == "atomic")
   {
-    // A relaxed counter update orders no ordinary data between workers.
-    // Its operand can still read shared state.
+    // Both the receiver and operand can read ordinary shared data even
+    // when the atomic operation itself needs no synchronization model.
+    Walk(p_lane, object, p_depth + 1);
     if ((name == "fetch_add" || name == "fetch_sub") && p_call.getNumArgs() == 2 &&
         StandardMethod(fn) && !object->HasSideEffects(*context_))
     {
@@ -1678,6 +1697,11 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
   {
     return Walk(p_lane, cleanup->getSubExpr(), p_depth + 1);
   }
+  if (const auto *element = dyn_cast<ArraySubscriptExpr>(expr))
+  {
+    Walk(p_lane, element->getBase(), p_depth + 1);
+    return Walk(p_lane, element->getIdx(), p_depth + 1);
+  }
   if (const auto *member = dyn_cast<MemberExpr>(expr))
   {
     return Walk(p_lane, member->getBase(), p_depth + 1);
@@ -1728,7 +1752,7 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
       op && op->getNumArgs() && StandardType(Unwrap(op->getArg(0))->getType()) == "atomic")
   {
     atomic_ = true;
-    for (unsigned i = 1; i < op->getNumArgs(); ++i)
+    for (unsigned i = 0; i < op->getNumArgs(); ++i)
     {
       Walk(p_lane, op->getArg(i), p_depth + 1);
     }

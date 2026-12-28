@@ -7,7 +7,14 @@ import sys
 import tempfile
 
 
-CALLER = """#include <mutex>
+ACCESSORS = """inline int &Counter() { static int value = 0; return value; }
+static inline int &PrivateCounter() { static int value = 0; return value; }
+inline int &OtherCounter() { static int value = 0; return value; }
+"""
+
+
+CALLER = """#include "accessors.hpp"
+#include <mutex>
 #include <thread>
 extern int shared;
 extern std::mutex guard;
@@ -26,6 +33,20 @@ void Flip(bool &);
 void Forward(int *);
 void Cycle(int &);
 
+void UpdateShared();
+void UpdatePrivate();
+void InlineShared() {
+  std::jthread worker(UpdateShared);
+  ++Counter();
+}
+void InlinePrivate() {
+  std::jthread worker(UpdatePrivate);
+  ++PrivateCounter();
+}
+void InlineDistinct() {
+  std::jthread worker(UpdateShared);
+  ++OtherCounter();
+}
 void Reference() {
   int x{};
   std::jthread worker([&] { Increment(x); });
@@ -111,7 +132,10 @@ void ChangedFlag() {
 }
 """
 
-HELPERS = """#include <mutex>
+HELPERS = """#include "accessors.hpp"
+#include <mutex>
+void UpdateShared() { ++Counter(); }
+void UpdatePrivate() { ++PrivateCounter(); }
 int shared{};
 std::mutex guard;
 void Increment(int &x) { ++x; }
@@ -148,7 +172,8 @@ def check(files):
     gaps = {"Recursive": "thread call limit", "Unavailable": "missing thread definition",
             "Ambiguous": "ambiguous thread definition", "PrivateAddress": "unresolved helper argument",
             "Control": "thread control flow", "ChangedFlag": "thread control flow"}
-    checked = {"Reference", "Pointer", "Read", "GlobalConflict", "Distinct", "Joined",
+    checked = {"InlineShared", "InlinePrivate", "InlineDistinct",
+               "Reference", "Pointer", "Read", "GlobalConflict", "Distinct", "Joined",
                "Guarded", "GuardedGlobal", "DifferentLocks", "Transitive"}
     coverage = {row["name"]: row for row in report["race_coverage"]}
     assert coverage.keys() == checked | gaps.keys(), coverage
@@ -156,7 +181,7 @@ def check(files):
         assert row["status"] == ("unsupported" if name in gaps else "checked"), row
         assert row["reason"] == gaps.get(name, ""), row
     findings = [item for item in report["findings"] if item["rule"] == "CC010"]
-    expected = {"Reference", "Pointer", "Read", "GlobalConflict", "DifferentLocks", "Transitive"}
+    expected = {"InlineShared", "Reference", "Pointer", "Read", "GlobalConflict", "DifferentLocks", "Transitive"}
     assert len(findings) == len(expected), findings
     for item in findings:
         path, line, _ = item["at"].rsplit(":", 2)
@@ -171,6 +196,7 @@ def check(files):
 
 with tempfile.TemporaryDirectory() as tmp:
     caller, helpers, second = [Path(tmp) / name for name in ("caller.cpp", "helpers.cpp", "other.cpp")]
+    (Path(tmp) / "accessors.hpp").write_text(ACCESSORS)
     caller.write_text(CALLER)
     helpers.write_text(HELPERS)
     second.write_text(SECOND)

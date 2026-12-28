@@ -356,8 +356,18 @@ Location Lower::At(SourceLocation p_location) const
 }
 int Lower::Link(const NamedDecl &p_decl, std::map<std::string, int> &p_known, int &p_next)
 {
-  // Two files can each have their own static function of the same name.
-  if (!p_decl.hasExternalFormalLinkage() && p_decl.getFormalLinkage() != Linkage::Module)
+  // A local static in a shared inline function denotes the same object
+  // in every unit. A file-local function instead has its own copy.
+  const NamedDecl *owner = &p_decl;
+  if (const auto *var = dyn_cast<VarDecl>(&p_decl); var && var->isStaticLocal())
+  {
+    const auto *fn = dyn_cast<FunctionDecl>(var->getDeclContext());
+    if (fn && fn->isInlined())
+    {
+      owner = fn;
+    }
+  }
+  if (!owner->hasExternalFormalLinkage() && owner->getFormalLinkage() != Linkage::Module)
   {
     return p_next++;
   }
