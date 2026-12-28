@@ -146,8 +146,8 @@ a new literal key in a local `std::map<std::string, T>` with arithmetic values
 from accessing a previously inserted element. Each overlapping worker can
 insert until a prior lookup is known to have occurred. A lookup under a
 common mutex establishes the key for later reads in the same thread.
-Dynamic keys, packed vector booleans and structural changes to a vector
-can prevent a verdict.
+Dynamic keys, unspecified evaluation order between map operations, packed
+vector booleans and structural changes to a vector can prevent a verdict.
 
 For local `make_shared` and `make_unique` results created before the first
 launch in the outer scope, CC010 follows dereferences, fields, `get()` aliases

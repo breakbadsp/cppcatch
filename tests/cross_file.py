@@ -9,6 +9,7 @@ import tempfile
 
 ACCESSORS = """inline int &Counter() { static int value = 0; return value; }
 static inline int &PrivateCounter() { static int value = 0; return value; }
+template<class T> int &PerType() { static int value = 0; return value; }
 inline int &OtherCounter() { static int value = 0; return value; }
 """
 
@@ -35,6 +36,15 @@ void Cycle(int &);
 
 void UpdateShared();
 void UpdatePrivate();
+void UpdateInt();
+void SharedSpecialization() {
+  std::jthread worker(UpdateInt);
+  ++PerType<int>();
+}
+void SeparateSpecializations() {
+  std::jthread worker(UpdateInt);
+  ++PerType<long>();
+}
 void InlineShared() {
   std::jthread worker(UpdateShared);
   ++Counter();
@@ -135,6 +145,7 @@ void ChangedFlag() {
 HELPERS = """#include "accessors.hpp"
 #include <mutex>
 void UpdateShared() { ++Counter(); }
+void UpdateInt() { ++PerType<int>(); }
 void UpdatePrivate() { ++PrivateCounter(); }
 int shared{};
 std::mutex guard;
@@ -172,7 +183,8 @@ def check(files):
     gaps = {"Recursive": "thread call limit", "Unavailable": "missing thread definition",
             "Ambiguous": "ambiguous thread definition", "PrivateAddress": "unresolved helper argument",
             "Control": "thread control flow", "ChangedFlag": "thread control flow"}
-    checked = {"InlineShared", "InlinePrivate", "InlineDistinct",
+    checked = {"SharedSpecialization", "SeparateSpecializations",
+               "InlineShared", "InlinePrivate", "InlineDistinct",
                "Reference", "Pointer", "Read", "GlobalConflict", "Distinct", "Joined",
                "Guarded", "GuardedGlobal", "DifferentLocks", "Transitive"}
     coverage = {row["name"]: row for row in report["race_coverage"]}
@@ -181,7 +193,7 @@ def check(files):
         assert row["status"] == ("unsupported" if name in gaps else "checked"), row
         assert row["reason"] == gaps.get(name, ""), row
     findings = [item for item in report["findings"] if item["rule"] == "CC010"]
-    expected = {"InlineShared", "Reference", "Pointer", "Read", "GlobalConflict", "DifferentLocks", "Transitive"}
+    expected = {"SharedSpecialization", "InlineShared", "Reference", "Pointer", "Read", "GlobalConflict", "DifferentLocks", "Transitive"}
     assert len(findings) == len(expected), findings
     for item in findings:
         path, line, _ = item["at"].rsplit(":", 2)

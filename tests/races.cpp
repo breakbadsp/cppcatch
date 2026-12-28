@@ -2230,3 +2230,55 @@ void LookupBeforeReaderLaunch()
   }
   std::jthread reader([&] { auto n = counts.size(); });
 } // ok
+int Touch(std::map<std::string, int> &p_counts, std::mutex &p_mutex)
+{
+  std::lock_guard lock(p_mutex);
+  ++p_counts["x"];
+  return 0;
+}
+std::size_t SizeBeforeLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return counts.size() << Touch(counts, mutex);
+} // CC010
+int SizeAfterLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return Touch(counts, mutex) >> counts.size();
+} // ok
+std::size_t UnorderedLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return counts.size() + Touch(counts, mutex);
+} // partial:unordered map evaluation
+std::size_t Combine(int p_offset, std::size_t p_size)
+{
+  return p_size + p_offset;
+}
+std::size_t UnorderedArguments()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return Combine(Touch(counts, mutex), counts.size());
+} // partial:unordered map evaluation
+void UnorderedWorkerArguments()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  std::jthread reader(Combine, Touch(counts, mutex), counts.size());
+} // partial:unordered map evaluation
+void OrderedWorkerArguments()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  std::jthread reader{Combine, Touch(counts, mutex), counts.size()};
+} // ok

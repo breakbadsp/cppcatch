@@ -185,6 +185,16 @@ private:
   Object ReturnedField(const Lane &p_lane, const FunctionDecl *p_fn, ExprPtr p_object,
                        bool p_pointer) const;
   int step_{};
+  // Traversal cannot establish an insertion before a size read in a sibling
+  // operand unless the language orders their evaluations.
+  int map_steps_{};
+  void CheckOrder(int p_begin, int p_middle)
+  {
+    if (p_begin != p_middle && p_middle != map_steps_)
+    {
+      Gap("unordered map evaluation");
+    }
+  }
   bool atomic_{};
   // A local flag is constant only if no traced access can change its value.
   std::set<int> writes_;
@@ -730,6 +740,10 @@ void Builder::Record(const Lane &p_lane, Object p_object, SourceLocation p_at, b
   {
     return Gap("access limit");
   }
+  if (!p_object.index_ && maps_.contains(p_object.base_))
+  {
+    ++map_steps_;
+  }
   auto access = Describe(p_object);
   access.at_ = At(p_at);
   access.worker_ = p_lane.id_;
@@ -887,8 +901,10 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
   {
     fn = definition;
   }
+  const int begin = map_steps_;
   for (unsigned i = 0; i < fn->getNumParams(); ++i)
   {
+    const int before = map_steps_;
     const auto *param = fn->getParamDecl(i);
     const auto *arg = Unwrap(p_ctor.getArg(i + 1));
     if (!param->getType()->isReferenceType())
@@ -916,6 +932,10 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
         }
       }
       child.private_.insert({param});
+      if (!p_ctor.isListInitialization())
+      {
+        CheckOrder(begin, before);
+      }
       continue;
     }
     const auto *call = dyn_cast<CallExpr>(arg);
@@ -1061,9 +1081,12 @@ void Builder::Helper(Lane &p_lane, const CallExpr &p_call, int p_depth)
   {
     return Gap("unsupported thread effect");
   }
+  const int begin = map_steps_;
   for (unsigned i = 0; i < fn->getNumParams(); ++i)
   {
+    const int before = map_steps_;
     BindArgument(p_lane, frame, *fn->getParamDecl(i), p_call.getArg(i), p_depth);
+    CheckOrder(begin, before);
     if (!trace_.gap_.empty())
     {
       return;
@@ -1713,17 +1736,28 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
     {
       return Gap("thread control flow");
     }
-    if (binary->getOpcode() == BO_Comma)
+    const bool sequenced = context_->getLangOpts().CPlusPlus17;
+    if (binary->getOpcode() == BO_Comma || (sequenced && binary->isShiftOp()))
     {
       Walk(p_lane, binary->getLHS(), p_depth + 1);
       return Walk(p_lane, binary->getRHS(), p_depth + 1);
     }
+    const int begin = map_steps_;
     Walk(p_lane, binary->getRHS(), p_depth + 1);
+    const int middle = map_steps_;
     if (binary->isAssignmentOp())
     {
-      return AccessAt(p_lane, binary->getLHS(), true);
+      AccessAt(p_lane, binary->getLHS(), true);
+      if (sequenced)
+      {
+        return;
+      }
     }
-    return Walk(p_lane, binary->getLHS(), p_depth + 1);
+    else
+    {
+      Walk(p_lane, binary->getLHS(), p_depth + 1);
+    }
+    return CheckOrder(begin, middle);
   }
   if (const auto *unary = dyn_cast<UnaryOperator>(expr))
   {
