@@ -937,16 +937,17 @@ void Engine::Exit(State &p_state, const Instruction &p_op, Value p_result)
     auto &block = p_state.memory_[p_result.target_];
     if (block.ended_ && !block.unknown_)
     {
-      // On targets that copy invalid pointer values, the caller can still release or use
-      // this exact allocation. A dangling reference or view has no such raw return contract.
-      const bool propagate = fn.result_ == Kind::Raw && block.freed_ && !p_state.frames_.empty();
+      // On targets that copy invalid pointer values the caller can still use
+      // the same address, even when its storage ended by leaving scope.
+      const bool propagate = fn.result_ == Kind::Raw && !p_state.frames_.empty();
       ReportBug(p_state, p_op.at_, 2, "returned borrow outlives its target", p_result.target_,
                 propagate ? PathAction::Continue : PathAction::Stop);
       if (!propagate)
       {
         return;
       }
-      Remember(block, p_op.at_, "released address returned here");
+      Remember(block, p_op.at_,
+               block.freed_ ? "released address returned here" : "expired address returned here");
     }
   }
   if (fn.result_ == Kind::Plain && p_result.target_)

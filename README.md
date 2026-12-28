@@ -28,8 +28,18 @@ build/cppcatch -p build --json src/engine.cpp
 ```
 
 Name several source files in one command to follow calls, globals and fields
-between them. A function defined in a file that you leave out stays unknown.
-So does a function that several files define under one external name.
+between them. Supply the definitions to resolve calls. Missing or ambiguous
+definitions can prevent a verdict.
+
+For named C++20 modules, build the project first with a matching Clang version.
+Use a compilation database with the module file paths for each importing unit.
+Include the interface, implementation and client together, in any order.
+
+```sh
+build/cppcatch -p build --json src/operations.cppm src/operations.cpp src/app.cpp
+```
+
+CppCatch does not build module files. Missing imports are parse errors.
 
 Use trusted build inputs. Run with `--headers` to include project header
 definitions, `--dump-ir` to see branch targets and `--trace` to follow executed
@@ -64,11 +74,17 @@ lifetime. A successful `lock()` keeps the object alive until that strong owner
 is released. If the last owner is already gone, `lock()` returns empty and
 `expired()` is true. An unknown group or throwing promotion can prevent a verdict.
 
-For a raw pointer returned after a proven release, CppCatch reports CC002
-at the return and follows the allocation into a visible caller. A later
+For a raw pointer returned after a proven release or the end of local
+storage, CppCatch reports CC002 at the return and follows the address into
+a visible caller. A later
 access can yield CC001 and a second release can yield CC003. This assumes
 the target preserves the pointer value when copying it. C++ leaves that
 [copy implementation-defined](https://eel.is/c++draft/basic.compound).
+
+The memory pass tracks smart pointer members initialized in aggregates or by
+a simple default constructor with one owner field, an empty body, no bases
+and no user-declared destructor. A borrow held by another object can outlive
+the owner after a reset or scope exit.
 
 For local `std::vector` objects with arithmetic elements and the default
 allocator, CppCatch follows pointers and references through direct helper
@@ -106,14 +122,30 @@ with at least one write and no common known mutex. The supported subset
 includes `std::thread` and `std::jthread` workers, simple lambdas,
 visible function workers, local aliases, explicit joins, scoped jthread joins,
 `std::mutex` and common RAII guards. Atomic-only operations are excluded.
-Visible straight-line helpers and non-virtual member functions are followed with
-the caller's thread and held locks, and a finding inside one is reported at the
-outermost call. Fields and constant-index array elements are separate locations.
+An explicit relaxed atomic fetch-add or fetch-sub does not protect nearby
+plain data.
+
+Visible straight-line helpers and non-virtual member functions inherit the
+caller's thread and held locks. Workers and free functions in other source
+files can also access globals, scalar arguments, scalar pointers and
+references, and mutex references. The linker binds these accesses to the
+caller's storage and reports the outer call with notes at the actual accesses.
+It follows up to eight levels of deferred calls with up to 32 arguments each.
+
+Nested fields and constant-index array elements are separate locations.
 A literal condition or a local boolean initialized with a literal and never
-written in the trace selects a single branch. A counted `for` loop can visit
-up to 64 iterations with a nonnegative `int` counter, literal bounds, a
-strict upper bound and unit increments. The body can use the counter as a
-direct array index. Each iteration retains its own access and lock history.
+written in the trace selects a single branch. A simple comparison reads its
+operands even when the outcome is unknown. A conflict that depends on which
+arm executes can prevent a verdict.
+
+Counted loops with unit increments and a nonnegative `int` or `size_t`
+counter, and simple range loops over local sequences, can visit up to 64
+elements. The analyzer tracks direct indices in local arithmetic
+`std::array` and fixed-size uses of `std::vector`. It distinguishes inserting
+a new literal key in a local `std::map<std::string, T>` with arithmetic values
+from accessing a previously inserted element. Dynamic keys, packed vector
+booleans and structural changes to a vector can prevent a verdict.
+
 For local `make_shared` and `make_unique` results created before the first
 launch in the outer scope, CC010 follows dereferences, fields, `get()` aliases
 and shared copies, including by-value captures. This covers arithmetic values
@@ -125,9 +157,8 @@ Inspect `race_coverage` separately. A recognized launch gets `checked` or
 Unresolved aliases between reference parameters, unmodeled destructors,
 dynamic local static initialization, unknown synchronization, mixed atomics
 and ordinary accesses, detached workers, unresolved control flow, recursive or
-virtual helpers, variable array indices, nested structs and containers can
-prevent a verdict. Race analysis does not
-cover general happens-before relationships, thread pools or cross-file calls.
+virtual helpers and unknown indices can prevent a verdict. Race analysis
+does not cover general happens-before relationships or thread pools.
 
 Both passes are bounded. A clean run can miss bugs, and infeasible paths can
 still produce warnings. Keep runtime sanitizers in the test pipeline.

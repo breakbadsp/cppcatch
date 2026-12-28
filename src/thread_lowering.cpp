@@ -20,9 +20,9 @@ struct Object
   const FieldDecl *field_{};
   std::optional<uint64_t> index_{};
   bool copy_{}; // A by-copy capture shares its declaration with the original.
+  std::vector<const FieldDecl *> parents_{};
   auto operator<=>(const Object &) const = default;
 };
-constexpr size_t kMaxAccesses = 1024;
 constexpr int kMaxSteps = 16000;
 
 std::string_view StandardType(QualType p_type)
@@ -126,7 +126,7 @@ struct Lane
   int id_{};
   std::set<int> locks_;
   std::map<const VarDecl *, Object> aliases_;
-  const VarDecl *receiver_{};
+  Object receiver_{};
   // A default member initializer names the object being built, not receiver_.
   bool constructing_{};
   SourceLocation call_; // Outermost call or construction that reached this code.
@@ -148,30 +148,45 @@ struct Lane
 class Builder final
 {
 public:
-  explicit Builder(const ASTContext &p_context) : context_(&p_context)
+  Builder(const ASTContext &p_context, const ThreadSymbol &p_symbol)
+      : context_(&p_context), symbol_(&p_symbol)
   {
   }
-  ThreadTrace Run(const FunctionDecl &p_function);
+  ThreadTrace Run(const FunctionDecl &p_function, bool p_root);
 
 private:
   const ASTContext *context_;
   ThreadTrace trace_;
-  std::map<Object, int> objects_;
+  const ThreadSymbol *symbol_;
+  std::map<std::pair<Object, int>, int> objects_;
+  void Summarize(const FunctionDecl &p_function);
+  void Defer(const Lane &p_lane, const FunctionDecl &p_fn);
+  Access Describe(const Object &p_object);
   // Stable factory results in the launching scope each name a distinct allocation.
   std::map<const VarDecl *, QualType> managed_;
+  struct Sequence
+  {
+    QualType element_;
+    uint64_t size_;
+  };
+  std::map<const VarDecl *, Sequence> sequences_;
+  // A map's structure and the mapped values are separate memory locations.
+  std::map<const VarDecl *, std::map<std::string, size_t>> maps_;
+  bool SequenceLocal(const VarDecl &p_var, ExprPtr p_init);
+  Object Subscript(const Lane &p_lane, const CXXOperatorCallExpr &p_op);
   bool Owner(Lane &p_lane, const VarDecl &p_var, ExprPtr p_init);
   Object SharedCopy(const Lane &p_lane, ExprPtr p_init) const;
   Object Managed(const Lane &p_lane, ExprPtr p_handle) const;
   Object ReturnedField(const Lane &p_lane, const FunctionDecl *p_fn, ExprPtr p_object,
                        bool p_pointer) const;
-  std::map<const Type *, int> types_;
   int step_{};
   bool atomic_{};
   // A local flag is constant only if no traced access can change its value.
-  std::set<int> flags_, writes_;
+  std::set<int> writes_;
   std::map<const VarDecl *, int> counters_;
   void Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth);
   void Loop(Lane &p_lane, const ForStmt &p_loop, int p_depth);
+  void Range(Lane &p_lane, const CXXForRangeStmt &p_loop, int p_depth);
   std::set<const FunctionDecl *> active_;
   void Gap(const char *p_reason)
   {
@@ -186,7 +201,7 @@ private:
     return loc.isValid() ? Location{loc.getFilename(), loc.getLine(), loc.getColumn()} : Location{};
   }
   Object Resolve(const Lane &p_lane, ExprPtr p_expr);
-  Object Member(const Lane &p_lane, const MemberExpr &p_expr) const;
+  Object Member(const Lane &p_lane, const MemberExpr &p_expr, unsigned p_depth = 0) const;
   static Object Named(const Lane &p_lane, const VarDecl *p_var);
   Object Pointee(const Lane &p_lane, ExprPtr p_pointer) const;
   Object Element(const Lane &p_lane, const ArraySubscriptExpr &p_expr);
@@ -198,19 +213,27 @@ private:
                    int p_depth);
   void BindArgument(Lane &p_lane, Lane &p_frame, const ParmVarDecl &p_param, ExprPtr p_arg,
                     int p_depth);
-  int Id(Object p_object)
+  int Id(const Object &p_object, int p_worker = 0)
   {
-    return objects_.try_emplace(p_object, static_cast<int>(objects_.size() + 1)).first->second;
+    // Globals keep one identity across traces. Only local mutexes need a worker key.
+    if (p_object.base_ && p_object.base_->hasGlobalStorage() && !p_object.field_ &&
+        !p_object.index_ && !p_object.copy_)
+    {
+      return -(*symbol_)(*p_object.base_);
+    }
+    return objects_
+        .try_emplace(std::pair{p_object, p_worker}, static_cast<int>(objects_.size() + 1))
+        .first->second;
   }
-  int Mutex(const Lane &p_lane, Object p_key)
+  int Mutex(const Lane &p_lane, const Object &p_key)
   {
-    if (p_key.base_ && p_key.base_->getType()->isReferenceType())
+    const int id = Id(p_key, p_lane.local_mutexes_.contains(p_key.base_) ? p_lane.id_ : 0);
+    if (p_key.base_ && p_key.base_->getType()->isReferenceType() &&
+        !trace_.parameters_.contains(id))
     {
       Gap("unresolved lock identity");
     }
-    const int base = Id(p_key);
-    // Two invocations of the same worker each construct their own locals.
-    return p_lane.local_mutexes_.contains(p_key.base_) ? -(base * 65 + p_lane.id_) : base;
+    return id;
   }
   void AccessAt(Lane &p_lane, ExprPtr p_expr, bool p_write);
   void Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth);
@@ -397,6 +420,159 @@ Object Builder::Element(const Lane &p_lane, const ArraySubscriptExpr &p_expr)
   key.index_ = index->getZExtValue();
   return key;
 }
+// Only outer-scope, pre-launch storage is stable for the entire trace.
+// Any mutating container method remains an unsupported effect.
+bool Builder::SequenceLocal(const VarDecl &p_var, ExprPtr p_init)
+{
+  const auto *spec =
+      dyn_cast_or_null<ClassTemplateSpecializationDecl>(p_var.getType()->getAsCXXRecordDecl());
+  if (!spec || spec->getTemplateArgs().size() != 2 || !p_var.hasLocalStorage())
+  {
+    return false;
+  }
+  const auto &args = spec->getTemplateArgs();
+  const bool array = StandardType(p_var.getType()) == "array";
+  if (args[0].getKind() != TemplateArgument::Type ||
+      args[1].getKind() != (array ? TemplateArgument::Integral : TemplateArgument::Type))
+  {
+    return false;
+  }
+  const auto element = args[0].getAsType();
+  if (!element->isArithmeticType())
+  {
+    return false;
+  }
+  if (array)
+  {
+    const auto &count = args[1].getAsIntegral();
+    if (count.getActiveBits() > 64)
+    {
+      return false;
+    }
+    sequences_[&p_var] = {element, count.getZExtValue()};
+    return true;
+  }
+  const auto *allocator = args[1].getAsType()->getAsCXXRecordDecl();
+  const auto *ctor = dyn_cast_or_null<CXXConstructExpr>(p_init);
+  if (element->isBooleanType() || !allocator || !allocator->isInStdNamespace() ||
+      !allocator->getIdentifier() || allocator->getName() != "allocator" || !ctor ||
+      !ctor->getNumArgs() || !ctor->getConstructor()->getParamDecl(0)->getType()->isIntegerType())
+  {
+    return false;
+  }
+  const auto *count = dyn_cast<IntegerLiteral>(Unwrap(ctor->getArg(0)));
+  if (!count || count->getValue().getActiveBits() > 31)
+  {
+    return false;
+  }
+  for (unsigned i = 1; i < ctor->getNumArgs(); ++i)
+  {
+    if (!isa<CXXDefaultArgExpr>(ctor->getArg(i)) &&
+        !isa<IntegerLiteral, FloatingLiteral>(Unwrap(ctor->getArg(i))))
+    {
+      return false;
+    }
+  }
+  sequences_[&p_var] = {element, count->getValue().getZExtValue()};
+  return true;
+}
+bool StringMap(const VarDecl &p_var, const CXXConstructExpr *p_ctor)
+{
+  if (!p_ctor || p_ctor->getNumArgs() || !p_var.hasLocalStorage())
+  {
+    return false;
+  }
+  const auto *map =
+      dyn_cast_or_null<ClassTemplateSpecializationDecl>(p_var.getType()->getAsCXXRecordDecl());
+  if (!map || map->getTemplateArgs().size() != 4)
+  {
+    return false;
+  }
+  const auto &args = map->getTemplateArgs();
+  const auto *key =
+      dyn_cast_or_null<ClassTemplateSpecializationDecl>(args[0].getAsType()->getAsCXXRecordDecl());
+  if (!key || StandardType(args[0].getAsType()) != "basic_string" ||
+      key->getTemplateArgs().size() != 3 || !args[1].getAsType()->isArithmeticType() ||
+      StandardType(args[2].getAsType()) != "less" ||
+      StandardType(args[3].getAsType()) != "allocator")
+  {
+    return false;
+  }
+  const auto &text = key->getTemplateArgs();
+  return text[0].getAsType()->isCharType() && StandardType(text[1].getAsType()) == "char_traits" &&
+         StandardType(text[2].getAsType()) == "allocator";
+}
+Object Builder::Subscript(const Lane &p_lane, const CXXOperatorCallExpr &p_op)
+{
+  auto key = Named(p_lane, Variable(p_op.getArg(0)));
+  const auto seq = sequences_.find(key.base_);
+  const auto *index = p_op.getArg(1);
+  if (auto map = maps_.find(key.base_); map != maps_.end() && !key.field_ && !key.index_)
+  {
+    const auto *ctor = dyn_cast<CXXConstructExpr>(Unwrap(index));
+    const auto *text = ctor && ctor->getNumArgs() == 2 && isa<CXXDefaultArgExpr>(ctor->getArg(1))
+                           ? dyn_cast<StringLiteral>(Unwrap(ctor->getArg(0)))
+                           : nullptr;
+    if (!text || text->getCharByteWidth() != 1 || text->getLength() > 256 ||
+        text->getBytes().contains('\0'))
+    {
+      Gap("unknown map key");
+      return {};
+    }
+    auto &keys = map->second;
+    const auto [entry, inserted] = keys.try_emplace(text->getBytes().str(), keys.size());
+    Record(p_lane, key, p_op.getExprLoc(), inserted);
+    key.index_ = entry->second;
+    return key;
+  }
+  if (seq == sequences_.end() || key.field_ || key.index_ || index->isValueDependent())
+  {
+    return {};
+  }
+  if (const auto it = counters_.find(Variable(index)); it != counters_.end())
+  {
+    key.index_ = it->second;
+  }
+  else if (const auto *literal = dyn_cast<IntegerLiteral>(Unwrap(index));
+           literal && literal->getValue().getActiveBits() <= 64)
+  {
+    key.index_ = literal->getValue().getZExtValue();
+  }
+  if (!key.index_ || *key.index_ >= seq->second.size_)
+  {
+    Gap("unresolved array element");
+    return {};
+  }
+  return key;
+}
+// Only a constant-initialized static followed by a direct reference return
+// can be resolved without executing the accessor and its effects.
+Object StaticScalar(const CallExpr &p_call)
+{
+  const auto *fn = p_call.getDirectCallee();
+  if (!fn || isa<CXXMethodDecl>(fn) || p_call.getNumArgs() ||
+      !isa<DeclRefExpr>(Unwrap(p_call.getCallee())) ||
+      !fn->getReturnType()->isLValueReferenceType())
+  {
+    return {};
+  }
+  const auto *body = dyn_cast_or_null<CompoundStmt>(fn->getBody());
+  if (!body || body->size() != 2)
+  {
+    return {};
+  }
+  const auto *decl = dyn_cast<DeclStmt>(body->body_front());
+  const auto *ret = dyn_cast<ReturnStmt>(body->body_back());
+  const auto *var =
+      decl && decl->isSingleDecl() ? dyn_cast<VarDecl>(decl->getSingleDecl()) : nullptr;
+  if (!var || !var->isStaticLocal() || var->getTLSKind() != VarDecl::TLS_None ||
+      !var->getType()->isArithmeticType() || !var->hasConstantInitialization() || !ret ||
+      Variable(ret->getRetValue()) != var)
+  {
+    return {};
+  }
+  return {var};
+}
 Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
 {
   const auto *expr = Unwrap(p_expr);
@@ -414,6 +590,12 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
                ? Managed(p_lane, op->getArg(0))
                : ReturnedField(p_lane, op->getDirectCallee(), op->getArg(0), false);
   }
+  if (const auto *op = dyn_cast_or_null<CXXOperatorCallExpr>(expr);
+      op && op->getOperator() == OO_Subscript && op->getNumArgs() == 2 &&
+      StandardMethod(op->getDirectCallee()))
+  {
+    return Subscript(p_lane, *op);
+  }
   if (const auto *element = dyn_cast_or_null<ArraySubscriptExpr>(expr))
   {
     return Element(p_lane, *element);
@@ -426,6 +608,10 @@ Object Builder::Resolve(const Lane &p_lane, ExprPtr p_expr)
   if (const auto *member = dyn_cast_or_null<MemberExpr>(expr))
   {
     return Member(p_lane, *member);
+  }
+  if (const auto *call = dyn_cast_or_null<CallExpr>(expr))
+  {
+    return StaticScalar(*call);
   }
   return Named(p_lane, Variable(expr));
 }
@@ -440,8 +626,13 @@ Object Builder::Named(const Lane &p_lane, const VarDecl *p_var)
       p_var && p_var->getTLSKind() != VarDecl::TLS_None && p_var == key.base_ && p_lane.id_;
   return !p_var || unbound || per_thread || p_lane.IsPrivate(p_var) ? Object{} : key;
 }
-Object Builder::Member(const Lane &p_lane, const MemberExpr &p_expr) const
+Object Builder::Member(const Lane &p_lane, const MemberExpr &p_expr, unsigned p_depth) const
 {
+  constexpr unsigned kMaxFields = 16;
+  if (p_depth >= kMaxFields)
+  {
+    return {};
+  }
   const auto *field = dyn_cast<FieldDecl>(p_expr.getMemberDecl());
   if (!field || field->isBitField() || field->getParent()->isUnion() ||
       field->getType()->isReferenceType())
@@ -456,22 +647,34 @@ Object Builder::Member(const Lane &p_lane, const MemberExpr &p_expr) const
     {
       return {};
     }
-    key.base_ = p_lane.receiver_;
+    key = p_lane.receiver_;
   }
   else
   {
-    key = p_expr.isArrow() ? Pointee(p_lane, object) : Named(p_lane, Variable(object));
-    if (key == Object{} || key.field_ || key.index_)
+    const auto *member = dyn_cast<MemberExpr>(object);
+    key = p_expr.isArrow() ? Pointee(p_lane, object)
+          : member         ? Member(p_lane, *member, p_depth + 1)
+                           : Named(p_lane, Variable(object));
+    if (key == Object{})
     {
       return {};
     }
   }
-  const auto type = managed_.contains(key.base_) ? managed_.at(key.base_)
-                    : key.base_                  ? key.base_->getType()
-                                                 : object->getType();
+  if (key.index_ || key.parents_.size() >= kMaxFields)
+  {
+    return {};
+  }
+  const auto type = key.field_                     ? key.field_->getType()
+                    : managed_.contains(key.base_) ? managed_.at(key.base_)
+                    : key.base_                    ? key.base_->getType()
+                                                   : object->getType();
   if (!HasSingleBase(*context_, ClassOf(type), dyn_cast<CXXRecordDecl>(field->getParent())))
   {
     return {};
+  }
+  if (key.field_)
+  {
+    key.parents_.push_back(key.field_);
   }
   key.field_ = field;
   return key;
@@ -512,14 +715,16 @@ void Builder::Record(const Lane &p_lane, Object p_object, SourceLocation p_at, b
   {
     return Gap("access limit");
   }
-  const auto *base = p_object.base_;
-  const auto *decl = p_object.field_ ? static_cast<const ValueDecl *>(p_object.field_) : base;
-  Access access{At(p_at),     decl->getNameAsString(), Id(p_object), p_lane.id_, ++step_, p_write,
-                p_lane.locks_};
+  auto access = Describe(p_object);
+  access.at_ = At(p_at);
+  access.worker_ = p_lane.id_;
+  access.step_ = ++step_;
+  access.write_ = p_write;
+  access.locks_ = p_lane.locks_;
   if (p_write)
   {
     writes_.insert(access.object_);
-    if (flags_.contains(access.object_))
+    if (trace_.flags_.contains(access.object_))
     {
       return Gap("thread control flow");
     }
@@ -528,28 +733,51 @@ void Builder::Record(const Lane &p_lane, Object p_object, SourceLocation p_at, b
   {
     access.call_ = At(p_lane.call_);
   }
+  trace_.accesses_.push_back(std::move(access));
+}
+Access Builder::Describe(const Object &p_object)
+{
+  const auto *base = p_object.base_;
+  const auto *decl = p_object.field_ ? static_cast<const ValueDecl *>(p_object.field_) : base;
+  Access access{};
+  access.object_ = Id(p_object);
+  access.name_ = decl->getNameAsString();
+  for (auto it = p_object.parents_.rbegin(); it != p_object.parents_.rend(); ++it)
+  {
+    access.name_ = (*it)->getNameAsString() + "." + access.name_;
+  }
   auto type = decl->getType().getNonReferenceType();
   if (p_object.index_)
   {
+    if (maps_.contains(base))
+    {
+      access.name_ += std::format(" mapped value #{}", *p_object.index_);
+      return access;
+    }
     access.name_ += std::format("[{}]", *p_object.index_);
     access.index_ = p_object.index_;
-    const auto *array = context_->getAsConstantArrayType(type);
-    if (!array)
+    if (const auto *array = context_->getAsConstantArrayType(type))
     {
-      return Gap("unresolved array element");
+      type = array->getElementType();
     }
-    type = array->getElementType();
+    else if (const auto it = sequences_.find(base); it != sequences_.end())
+    {
+      type = it->second.element_;
+    }
+    else
+    {
+      Gap("unresolved array element");
+      return {};
+    }
   }
   access.reference_ = !base || (base->getType()->isReferenceType() &&
                                 (isa<ParmVarDecl>(base) || base->hasGlobalStorage()));
   if (access.reference_ || base->hasGlobalStorage())
   {
-    const auto *scalar = type.getCanonicalType().getUnqualifiedType().getTypePtr();
-    access.external_type_ =
-        types_.try_emplace(scalar, static_cast<int>(types_.size() + 1)).first->second;
+    access.external_type_ = type.getCanonicalType().getUnqualifiedType().getAsString();
     access.field_ = p_object.field_ ? Id({nullptr, p_object.field_}) : 0;
   }
-  trace_.accesses_.push_back(std::move(access));
+  return access;
 }
 void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstructExpr &p_ctor)
 {
@@ -636,12 +864,14 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
   {
     fn = dyn_cast<FunctionDecl>(ref->getDecl());
   }
-  if (!fn || !fn->getDefinition() || !fn->getBody() ||
-      fn->getNumParams() + 1 != p_ctor.getNumArgs())
+  if (!fn || fn->getNumParams() + 1 != p_ctor.getNumArgs())
   {
     return Gap("unresolved worker");
   }
-  fn = fn->getDefinition();
+  if (const auto *definition = fn->getDefinition())
+  {
+    fn = definition;
+  }
   for (unsigned i = 0; i < fn->getNumParams(); ++i)
   {
     const auto *param = fn->getParamDecl(i);
@@ -686,6 +916,11 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
   child.id_ = static_cast<int>(trace_.workers_.size());
   p_parent.threads_[&p_handle] = child.id_;
   trace_.workers_.push_back({At(p_handle.getLocation()), ++step_, 0});
+  if (!fn->getBody())
+  {
+    child.call_ = p_handle.getLocation();
+    return Defer(child, *fn);
+  }
   Walk(child, fn->getBody(), 0);
   if (!child.locks_.empty())
   {
@@ -711,8 +946,8 @@ bool Builder::BindReceiver(const Lane &p_lane, Lane &p_frame, const CXXMemberCal
   }
   const auto key =
       object->getType()->isPointerType() ? Pointee(p_lane, object) : Resolve(p_lane, object);
-  p_frame.receiver_ = key.base_;
-  return key.base_ && !key.field_ && !key.index_;
+  p_frame.receiver_ = key;
+  return key != Object{} && !key.index_;
 }
 bool Builder::BindPointer(Lane &p_lane, Lane &p_frame, const ParmVarDecl &p_param, ExprPtr p_arg,
                           int p_depth)
@@ -783,9 +1018,9 @@ void Builder::BindArgument(Lane &p_lane, Lane &p_frame, const ParmVarDecl &p_par
 void Builder::Helper(Lane &p_lane, const CallExpr &p_call, int p_depth)
 {
   const auto *callee = p_call.getDirectCallee();
-  const auto *fn = callee ? callee->getDefinition() : nullptr;
-  if (!fn || !fn->getBody() || fn->isVariadic() || fn->isInStdNamespace() ||
-      isa<CXXOperatorCallExpr>(p_call) || fn->getNumParams() != p_call.getNumArgs())
+  const auto *fn = callee && callee->getDefinition() ? callee->getDefinition() : callee;
+  if (!fn || fn->isVariadic() || fn->isInStdNamespace() || isa<CXXOperatorCallExpr>(p_call) ||
+      fn->getNumParams() != p_call.getNumArgs())
   {
     return Gap("unsupported thread effect");
   }
@@ -814,6 +1049,14 @@ void Builder::Helper(Lane &p_lane, const CallExpr &p_call, int p_depth)
   for (unsigned i = 0; i < fn->getNumParams(); ++i)
   {
     BindArgument(p_lane, frame, *fn->getParamDecl(i), p_call.getArg(i), p_depth);
+    if (!trace_.gap_.empty())
+    {
+      return;
+    }
+  }
+  if (!fn->getBody())
+  {
+    return Defer(frame, *fn);
   }
   if (!active_.insert(fn).second)
   {
@@ -829,6 +1072,11 @@ void Builder::Helper(Lane &p_lane, const CallExpr &p_call, int p_depth)
 void Builder::Construct(Lane &p_lane, const CXXConstructExpr &p_ctor, int p_depth)
 {
   const auto *ctor = p_ctor.getConstructor();
+  if (StandardType(p_ctor.getType()) == "atomic" && p_ctor.getNumArgs() == 1 &&
+      p_ctor.getArg(0)->getType()->isArithmeticType())
+  {
+    return Walk(p_lane, p_ctor.getArg(0), p_depth + 1);
+  }
   if (!p_ctor.getNumArgs() && (ctor->isTrivial() || StandardType(p_ctor.getType()) == "mutex"))
   {
     return;
@@ -898,8 +1146,29 @@ void Builder::Method(Lane &p_lane, const CXXMemberCallExpr &p_call, int p_depth)
     p_lane.threads_.erase(handle);
     return;
   }
+  if (type == "map" && (name == "size" || name == "empty") && !p_call.getNumArgs())
+  {
+    const auto key = Named(p_lane, Variable(object));
+    if (maps_.contains(key.base_) && !key.field_ && !key.index_)
+    {
+      return Record(p_lane, key, p_call.getExprLoc(), false);
+    }
+  }
   if (type == "atomic")
   {
+    // A relaxed counter update orders no ordinary data between workers.
+    // Its operand can still read shared state.
+    if ((name == "fetch_add" || name == "fetch_sub") && p_call.getNumArgs() == 2 &&
+        StandardMethod(fn) && !object->HasSideEffects(*context_))
+    {
+      const auto *order = dyn_cast<DeclRefExpr>(Unwrap(p_call.getArg(1)));
+      const auto *decl = order ? order->getDecl() : nullptr;
+      if (decl && decl->isInStdNamespace() && decl->getIdentifier() &&
+          decl->getName() == "memory_order_relaxed")
+      {
+        return Walk(p_lane, p_call.getArg(0), p_depth + 1);
+      }
+    }
     atomic_ = true;
     for (const auto *arg : p_call.arguments())
     {
@@ -999,6 +1268,27 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
             !Owner(p_lane, *var, init))
         {
           return Gap("unresolved smart pointer");
+        }
+      }
+      else if (type == "map" && !var->getType()->isReferenceType())
+      {
+        if (p_depth || p_lane.id_ || p_lane.call_.isValid() || trace_.workers_.size() != 1 ||
+            !StringMap(*var, ctor))
+        {
+          return Gap("unsupported thread container");
+        }
+        maps_.try_emplace(var);
+      }
+      else if ((type == "vector" || type == "array") && !var->getType()->isReferenceType())
+      {
+        if (p_depth || p_lane.id_ || p_lane.call_.isValid() || trace_.workers_.size() != 1 ||
+            !SequenceLocal(*var, init))
+        {
+          return Gap("unsupported thread container");
+        }
+        if (type == "array")
+        {
+          Walk(p_lane, var->getInit(), p_depth + 1);
         }
       }
       else if (var->getType().isDestructedType() != QualType::DK_none)
@@ -1118,6 +1408,32 @@ auto LiteralValue(ExprPtr p_expr, const ASTContext &p_context)
              ? p_expr->getIntegerConstantExpr(p_context)
              : std::nullopt;
 }
+// Conditional arithmetic can touch scalar data, but must leave the trace's
+// control flow, locks and aliases unchanged regardless of which arm runs.
+bool ScalarArm(const Stmt *p_stmt, int p_depth)
+{
+  if (!p_stmt)
+  {
+    return true;
+  }
+  if (p_depth > 32 || !isa<CompoundStmt, NullStmt, BinaryOperator, UnaryOperator, ParenExpr,
+                           ImplicitCastExpr, DeclRefExpr, IntegerLiteral>(p_stmt))
+  {
+    return false;
+  }
+  if (const auto *expr = dyn_cast<Expr>(p_stmt); expr && !expr->getType()->isIntegerType())
+  {
+    return false;
+  }
+  for (const auto *child : p_stmt->children())
+  {
+    if (!ScalarArm(child, p_depth + 1))
+    {
+      return false;
+    }
+  }
+  return true;
+}
 void Builder::Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth)
 {
   const auto *condition = p_branch.getCond();
@@ -1127,6 +1443,29 @@ void Builder::Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth)
     return Gap("thread control flow");
   }
   auto value = LiteralValue(condition, *context_);
+  if (const auto *test = dyn_cast<BinaryOperator>(Unwrap(condition));
+      test && test->isComparisonOp() && isa<DeclRefExpr, IntegerLiteral>(Unwrap(test->getLHS())) &&
+      isa<DeclRefExpr, IntegerLiteral>(Unwrap(test->getRHS())))
+  {
+    // The comparison reads its operands even when the outcome is unknown.
+    Walk(p_lane, condition, p_depth + 1);
+    value = condition->getIntegerConstantExpr(*context_);
+    if (!value)
+    {
+      if (!ScalarArm(p_branch.getThen(), 0) || !ScalarArm(p_branch.getElse(), 0))
+      {
+        return Gap("thread control flow");
+      }
+      const auto first = trace_.accesses_.size();
+      Walk(p_lane, p_branch.getThen(), p_depth + 1);
+      Walk(p_lane, p_branch.getElse(), p_depth + 1);
+      for (auto i = first; i < trace_.accesses_.size(); ++i)
+      {
+        trace_.accesses_[i].conditional_ = true;
+      }
+      return;
+    }
+  }
   if (!value)
   {
     const auto *var = Variable(condition);
@@ -1141,7 +1480,7 @@ void Builder::Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth)
     {
       return Gap("thread control flow");
     }
-    flags_.insert(id);
+    trace_.flags_.insert(id);
     value = LiteralValue(var->getInit(), *context_);
     if (!value)
     {
@@ -1156,9 +1495,10 @@ void Builder::Branch(Lane &p_lane, const IfStmt &p_branch, int p_depth)
   }
   Walk(p_lane, chosen, p_depth + 1);
 }
-// The induction variable may select an element, but its address must never
-// escape or its value change outside the increment.
-bool UsesOnlyAsIndex(const Stmt *p_stmt, const VarDecl *p_counter, int p_depth)
+constexpr int kIterations = 64;
+// The induction variable may be read, but its address must never escape
+// or its value change outside the increment.
+bool SimpleLoopBody(const Stmt *p_stmt, const VarDecl *p_counter, int p_depth)
 {
   if (!p_stmt)
   {
@@ -1172,14 +1512,15 @@ bool UsesOnlyAsIndex(const Stmt *p_stmt, const VarDecl *p_counter, int p_depth)
   {
     return ref->getDecl() != p_counter;
   }
-  if (const auto *index = dyn_cast<ArraySubscriptExpr>(p_stmt);
-      index && Variable(index->getIdx()) == p_counter)
+  if (const auto *cast = dyn_cast<ImplicitCastExpr>(p_stmt);
+      p_counter && cast && cast->getCastKind() == CK_LValueToRValue &&
+      Variable(cast->getSubExpr()) == p_counter)
   {
-    return UsesOnlyAsIndex(index->getBase(), p_counter, p_depth + 1);
+    return true;
   }
   for (const auto *child : p_stmt->children())
   {
-    if (!UsesOnlyAsIndex(child, p_counter, p_depth + 1))
+    if (!SimpleLoopBody(child, p_counter, p_depth + 1))
     {
       return false;
     }
@@ -1188,34 +1529,82 @@ bool UsesOnlyAsIndex(const Stmt *p_stmt, const VarDecl *p_counter, int p_depth)
 }
 void Builder::Loop(Lane &p_lane, const ForStmt &p_loop, int p_depth)
 {
-  constexpr int kIterations = 64;
   const auto *init = dyn_cast_or_null<DeclStmt>(p_loop.getInit());
   const auto *var =
       init && init->isSingleDecl() ? dyn_cast<VarDecl>(init->getSingleDecl()) : nullptr;
   const auto *test = dyn_cast_or_null<BinaryOperator>(Unwrap(p_loop.getCond()));
   const auto *step = dyn_cast_or_null<UnaryOperator>(Unwrap(p_loop.getInc()));
   if (!var || !var->hasLocalStorage() || !var->hasInit() || var->getType().isVolatileQualified() ||
-      !var->getType()->isSpecificBuiltinType(BuiltinType::Int) || !test ||
-      test->getOpcode() != BO_LT || Variable(test->getLHS()) != var ||
-      !test->getLHS()->getType()->isSpecificBuiltinType(BuiltinType::Int) || !step ||
+      (!var->getType()->isSpecificBuiltinType(BuiltinType::Int) &&
+       !context_->hasSameUnqualifiedType(var->getType(), context_->getSizeType())) ||
+      !test || test->getOpcode() != BO_LT || Variable(test->getLHS()) != var ||
+      !context_->hasSameUnqualifiedType(test->getLHS()->getType(), var->getType()) || !step ||
       !step->isIncrementOp() || Variable(step->getSubExpr()) != var ||
-      !UsesOnlyAsIndex(p_loop.getBody(), var, 0))
+      !SimpleLoopBody(p_loop.getBody(), var, 0))
   {
     return Gap("thread control flow");
   }
   const auto first = LiteralValue(var->getInit(), *context_);
-  const auto limit = LiteralValue(test->getRHS(), *context_);
-  if (!first || !limit || first->isNegative() || limit->isNegative() ||
-      limit->getSExtValue() - first->getSExtValue() > kIterations)
+  const auto *rhs = test->getRHS();
+  std::optional<uint64_t> limit;
+  if (const auto bound = LiteralValue(rhs, *context_); bound && !bound->isNegative())
+  {
+    limit = bound->getZExtValue();
+  }
+  else if (const auto *call = dyn_cast<CXXMemberCallExpr>(Unwrap(rhs));
+           call && StandardMethod(call->getMethodDecl()) &&
+           call->getMethodDecl()->getIdentifier() && call->getMethodDecl()->getName() == "size" &&
+           !call->getNumArgs())
+  {
+    const auto key = Named(p_lane, Variable(call->getImplicitObjectArgument()));
+    if (const auto seq = sequences_.find(key.base_); seq != sequences_.end())
+    {
+      limit = seq->second.size_;
+    }
+  }
+  if (!first || !limit || first->isNegative() || first->getActiveBits() > 31 ||
+      *limit > INT32_MAX || *limit > first->getZExtValue() + kIterations)
   {
     return Gap("thread control flow");
   }
-  for (auto i = first->getSExtValue(); i < limit->getSExtValue() && trace_.gap_.empty(); ++i)
+  p_lane.private_.insert({var});
+  for (auto i = first->getZExtValue(); i < *limit && trace_.gap_.empty(); ++i)
   {
     counters_[var] = static_cast<int>(i);
     Walk(p_lane, p_loop.getBody(), p_depth + 1);
   }
   counters_.erase(var);
+  p_lane.private_.erase({var});
+}
+void Builder::Range(Lane &p_lane, const CXXForRangeStmt &p_loop, int p_depth)
+{
+  auto key = Named(p_lane, Variable(p_loop.getRangeInit()));
+  const auto seq = sequences_.find(key.base_);
+  const auto *item = p_loop.getLoopVariable();
+  if (p_loop.getInit() || !item || HasLaunch(p_loop.getBody()) || seq == sequences_.end() ||
+      seq->second.size_ > kIterations ||
+      !context_->hasSameUnqualifiedType(item->getType().getNonReferenceType(),
+                                        seq->second.element_) ||
+      !SimpleLoopBody(p_loop.getBody(), nullptr, 0))
+  {
+    return Gap("thread control flow");
+  }
+  for (uint64_t i = 0; i < seq->second.size_ && trace_.gap_.empty(); ++i)
+  {
+    key.index_ = i;
+    if (item->getType()->isReferenceType())
+    {
+      p_lane.aliases_[item] = key;
+    }
+    else
+    {
+      Record(p_lane, key, item->getLocation(), false);
+      p_lane.private_.insert({item});
+    }
+    Walk(p_lane, p_loop.getBody(), p_depth + 1);
+  }
+  p_lane.aliases_.erase(item);
+  p_lane.private_.erase({item});
 }
 void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
 {
@@ -1230,6 +1619,10 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
   if (const auto *branch = dyn_cast<IfStmt>(p_stmt))
   {
     return Branch(p_lane, *branch, p_depth);
+  }
+  if (const auto *range = dyn_cast<CXXForRangeStmt>(p_stmt))
+  {
+    return Range(p_lane, *range, p_depth);
   }
   if (const auto *loop = dyn_cast<ForStmt>(p_stmt))
   {
@@ -1378,11 +1771,99 @@ void Builder::Walk(Lane &p_lane, const Stmt *p_stmt, int p_depth)
   }
   Gap("unsupported thread effect");
 }
-ThreadTrace Builder::Run(const FunctionDecl &p_function)
+bool CanSummarize(const FunctionDecl &p_fn)
 {
-  if (!HasLaunch(p_function.getBody()))
+  if ((!p_fn.hasExternalFormalLinkage() && p_fn.getFormalLinkage() != Linkage::Module) ||
+      isa<CXXMethodDecl>(p_fn) || p_fn.isVariadic() || p_fn.isInStdNamespace() ||
+      p_fn.getNumParams() > 32)
   {
-    return {};
+    return false;
+  }
+  for (const auto *param : p_fn.parameters())
+  {
+    const auto type = param->getType();
+    const auto value = type->isPointerType() ? type->getPointeeType() : type.getNonReferenceType();
+    if ((!value->isScalarType() || value->isPointerType()) &&
+        !(type->isReferenceType() && StandardType(value) == "mutex"))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+void Builder::Defer(const Lane &p_lane, const FunctionDecl &p_fn)
+{
+  if (!CanSummarize(p_fn))
+  {
+    return Gap("unsupported thread effect");
+  }
+  if (trace_.calls_.size() >= kMaxAccesses)
+  {
+    return Gap("thread call limit");
+  }
+  ThreadCall call{(*symbol_)(p_fn), At(p_lane.call_), p_lane.id_, ++step_, p_lane.locks_, {}};
+  for (const auto *param : p_fn.parameters())
+  {
+    if (const auto it = p_lane.pointers_.find(param); it != p_lane.pointers_.end())
+    {
+      call.arguments_.push_back(Describe(it->second));
+    }
+    else if (const auto it = p_lane.aliases_.find(param); it != p_lane.aliases_.end())
+    {
+      auto arg = Describe(it->second);
+      if (StandardType(param->getType()) == "mutex")
+      {
+        arg.object_ = Mutex(p_lane, it->second);
+      }
+      call.arguments_.push_back(std::move(arg));
+    }
+    else
+    {
+      call.arguments_.emplace_back();
+    }
+  }
+  trace_.calls_.push_back(std::move(call));
+}
+void Builder::Summarize(const FunctionDecl &p_function)
+{
+  if (!CanSummarize(p_function))
+  {
+    return Gap("unsupported thread effect");
+  }
+  Lane frame;
+  frame.id_ = 1;
+  for (unsigned i = 0; i < p_function.getNumParams(); ++i)
+  {
+    const auto *param = p_function.getParamDecl(i);
+    const auto type = param->getType();
+    if (!type->isReferenceType())
+    {
+      frame.private_.insert({param});
+    }
+    if (type->isPointerType())
+    {
+      // The pointer copy is private. References bound to *param still alias the caller.
+      const Object target{.base_ = param, .copy_ = true};
+      frame.pointers_[param] = target;
+      trace_.parameters_.emplace(Id(target), i);
+    }
+    else if (type->isReferenceType())
+    {
+      trace_.parameters_.emplace(Id({param}), i);
+    }
+  }
+  Walk(frame, p_function.getBody(), 0);
+  if (!frame.locks_.empty() || atomic_)
+  {
+    Gap("unsupported helper synchronization");
+  }
+}
+ThreadTrace Builder::Run(const FunctionDecl &p_function, bool p_root)
+{
+  if (!p_root || !HasLaunch(p_function.getBody()))
+  {
+    Summarize(p_function);
+    return std::move(trace_);
   }
   trace_.candidate_ = true;
   Lane parent;
@@ -1395,15 +1876,16 @@ ThreadTrace Builder::Run(const FunctionDecl &p_function)
   {
     Gap("unresolved launch");
   }
-  if (atomic_ && !trace_.accesses_.empty())
+  if (atomic_ && (!trace_.accesses_.empty() || !trace_.calls_.empty()))
   {
     Gap("mixed atomic synchronization");
   }
   return std::move(trace_);
 }
 } // namespace
-ThreadTrace LowerThreads(const clang::ASTContext &p_context, const clang::FunctionDecl &p_function)
+ThreadTrace LowerThreads(const clang::ASTContext &p_context, const clang::FunctionDecl &p_function,
+                         const ThreadSymbol &p_symbol, bool p_root)
 {
-  return Builder(p_context).Run(p_function);
+  return Builder(p_context, p_symbol).Run(p_function, p_root);
 }
 } // namespace cppcatch
