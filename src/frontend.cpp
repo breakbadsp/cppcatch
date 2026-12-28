@@ -9,6 +9,7 @@
 #include <clang/AST/Mangle.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/StmtCXX.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Tooling/CommonOptionsParser.h>
@@ -185,7 +186,7 @@ struct Loop
 struct Linker
 {
   Program program_;
-  std::map<int, ThreadTrace> threads_;
+  ThreadTraces threads_;
   std::map<std::string, int> functions_, globals_, fields_;
   int next_function_{1}, next_global_{1};
   int units_{};
@@ -239,6 +240,7 @@ private:
   std::vector<int> built_;
   std::map<int, int> moved_;
   bool InitializeWrapper(Slot p_base, const CXXConstructExpr &p_ctor);
+  void InitializeOwner(Slot p_base, const FieldDecl &p_field, const Expr &p_init);
   void Capture(const LambdaExpr &p_expr, Slot p_slot, bool p_temporary);
   Slot Invoke(const CXXOperatorCallExpr &p_call, bool p_bind);
   Slot CallResult(Slot p_out, const CallExpr &p_call, bool p_bind);
@@ -355,8 +357,18 @@ Location Lower::At(SourceLocation p_location) const
 }
 int Lower::Link(const NamedDecl &p_decl, std::map<std::string, int> &p_known, int &p_next)
 {
-  // Two files can each have their own static function of the same name.
-  if (!p_decl.hasExternalFormalLinkage())
+  // A local static follows the linkage of its enclosing function, including
+  // inline definitions and template specializations shared across units.
+  const NamedDecl *owner = &p_decl;
+  if (const auto *var = dyn_cast<VarDecl>(&p_decl); var && var->isStaticLocal())
+  {
+    const auto *fn = dyn_cast<FunctionDecl>(var->getDeclContext());
+    if (fn)
+    {
+      owner = fn;
+    }
+  }
+  if (!owner->hasExternalFormalLinkage() && owner->getFormalLinkage() != Linkage::Module)
   {
     return p_next++;
   }
@@ -738,7 +750,12 @@ void Lower::InitializeRecord(Slot p_base, const CXXRecordDecl &p_type, const Ini
       }
       continue;
     }
-    if (child)
+    if (child && IsOwner(Classify(type)) && !type->isReferenceType() &&
+        isa<CXXDefaultInitExpr>(child))
+    {
+      InitializeOwner(p_base, *field, *child);
+    }
+    else if (child)
     {
       const auto dest = Field(p_base, *field, at);
       Assign(dest, ExprSlot(child), child, Classify(field->getType()), at);
@@ -803,21 +820,44 @@ void Lower::InitializeArray(Slot p_array, QualType p_element, const InitListExpr
     }
   }
 }
+void Lower::InitializeOwner(Slot p_base, const FieldDecl &p_field, const Expr &p_init)
+{
+  const auto *implicit = dyn_cast<CXXDefaultInitExpr>(&p_init);
+  const auto *expr = implicit ? implicit->getExpr() : &p_init;
+  const auto at = expr->getExprLoc();
+  const auto member = Field(p_base, p_field, at);
+  // A member initializer sees the new object as this, even inside another method.
+  const auto caller = self_;
+  self_ = p_base;
+  const auto source = ExprSlot(expr);
+  self_ = caller;
+  Assign(member, source, expr, Classify(p_field.getType()), at);
+}
 bool Lower::InitializeWrapper(Slot p_base, const CXXConstructExpr &p_ctor)
 {
   const auto *ctor = p_ctor.getConstructor();
   const auto *record = ctor->getParent();
   const auto *body = dyn_cast_or_null<CompoundStmt>(ctor->getBody());
   if (!body || !body->body_empty() || record->isUnion() || record->getNumBases() ||
-      ctor->getNumParams() != 1 || p_ctor.getNumArgs() != 1 ||
-      !ctor->getParamDecl(0)->getType()->isPointerType() || ctor->getNumCtorInitializers() != 1 ||
+      ctor->getNumCtorInitializers() != 1 ||
       std::distance(record->field_begin(), record->field_end()) != 1)
   {
     return false;
   }
   const auto *init = *ctor->init_begin();
   const auto *field = init->getMember();
-  if (!field || !field->getType()->isPointerType())
+  if (!field)
+  {
+    return false;
+  }
+  if (!ctor->getNumParams() && !p_ctor.getNumArgs() && !record->hasUserDeclaredDestructor() &&
+      !field->getType()->isReferenceType() && IsOwner(Classify(field->getType())))
+  {
+    InitializeOwner(p_base, *field, *init->getInit());
+    return true;
+  }
+  if (ctor->getNumParams() != 1 || p_ctor.getNumArgs() != 1 ||
+      !ctor->getParamDecl(0)->getType()->isPointerType() || !field->getType()->isPointerType())
   {
     return false;
   }
@@ -3632,6 +3672,11 @@ Slot Lower::Alias(Slot p_source, const char *p_place, bool p_nullable, SourceLoc
 }
 void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
 {
+  // The PCM can spell the same path differently, making one body look ambiguous.
+  if (p_decl.isFromASTFile() && p_decl.isInNamedModule())
+  {
+    return;
+  }
   auto id = Id(p_decl);
   const auto at_name = At(p_decl.getLocation());
   if (const auto known = program_.find(id); known != program_.end())
@@ -3657,12 +3702,28 @@ void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
   fn_->root_ = p_root &&
                (headers || context_->getSourceManager().isWrittenInMainFile(
                                context_->getSourceManager().getExpansionLoc(p_decl.getLocation())));
-  if (fn_->root_)
+  const bool shared = !isa<CXXMethodDecl>(p_decl) && (p_decl.hasExternalFormalLinkage() ||
+                                                      p_decl.getFormalLinkage() == Linkage::Module);
+  if (fn_->root_ || shared)
   {
-    auto thread_trace = LowerThreads(*context_, p_decl);
-    if (thread_trace.candidate_)
+    const auto symbol = [this](const NamedDecl &p_name)
     {
-      linker_->threads_.emplace(id, std::move(thread_trace));
+      if (const auto *fn = dyn_cast<FunctionDecl>(&p_name))
+      {
+        return Id(*fn);
+      }
+      const auto &var = cast<VarDecl>(p_name);
+      auto &global = globals_[var.getCanonicalDecl()];
+      if (!global)
+      {
+        global = Link(var, linker_->globals_, linker_->next_global_);
+      }
+      return global;
+    };
+    auto trace = LowerThreads(*context_, p_decl, symbol, fn_->root_);
+    if (trace.candidate_ || shared)
+    {
+      linker_->threads_.emplace(id, std::move(trace));
     }
   }
   closures_.clear();
@@ -3782,7 +3843,8 @@ void Lower::Scan(const DeclContext &p_context, int p_depth)
       }
     }
     else if (const auto *scope = dyn_cast<DeclContext>(decl);
-             scope && (scope->isNamespace() || scope->isRecord() || isa<LinkageSpecDecl>(decl)))
+             scope &&
+             (scope->isNamespace() || scope->isRecord() || isa<LinkageSpecDecl, ExportDecl>(decl)))
     {
       Scan(*scope, p_depth + 1);
     }
@@ -3939,6 +4001,14 @@ public:
   explicit Action(Linker &p_linker) : linker_(&p_linker)
   {
   }
+  bool PrepareToExecuteAction(CompilerInstance &p_compiler) override
+  {
+    // A concurrent append can overwrite the terminator of a mapped input
+    // while Clang is still lexing it. Request owned buffers for user files.
+    p_compiler.setSourceManager(llvm::makeIntrusiveRefCnt<SourceManager>(
+        p_compiler.getDiagnostics(), p_compiler.getFileManager(), /*UserFilesAreVolatile=*/true));
+    return true;
+  }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override
   {
     return std::make_unique<Consumer>(*linker_);
@@ -3975,12 +4045,12 @@ void Check(Linker &p_linker, Results &p_results)
     }
     p_results.Record(fn, Analyze(p_linker.program_, id, trace));
     const auto thread = p_linker.threads_.find(id);
-    if (thread == p_linker.threads_.end())
+    if (thread == p_linker.threads_.end() || !thread->second.candidate_)
     {
       continue;
     }
     auto &t = thread->second;
-    auto races = CheckRaces(t);
+    auto races = CheckRaces(t, p_linker.threads_, p_linker.ambiguous_);
     p_results.findings_.insert(races.begin(), races.end());
     p_results.races_.push_back(
         llvm::json::Object{{"name", fn.name_},

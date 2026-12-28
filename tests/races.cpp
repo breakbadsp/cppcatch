@@ -1,7 +1,11 @@
+#include <array>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 void SiblingWrites()
 {
@@ -178,7 +182,7 @@ void Opaque()
         ++x;
       });
   ++x;
-} // partial:unsupported thread effect
+} // partial:missing thread definition
 void Named()
 {
   int x = 0;
@@ -1691,3 +1695,590 @@ void OverBudgetLoop()
       });
   ++x;
 } // partial:thread control flow
+void ArrayElementAlias()
+{
+  std::array<int, 3> items{};
+  auto &alias = items[1];
+  std::jthread worker([&] { ++alias; });
+  ++items[1];
+} // CC010
+void SeparateArrayElements()
+{
+  std::array<int, 3> items{};
+  auto &alias = items[1];
+  std::jthread worker([&] { ++alias; });
+  ++items[2];
+} // ok
+void JoinedArrayRead()
+{
+  std::array<int, 3> items{};
+  std::jthread worker([&] { ++items[0]; });
+  worker.join();
+  int seen = items[0];
+} // ok
+void IteratedArray()
+{
+  std::array<int, 3> items{};
+  std::jthread worker(
+      [&]
+      {
+        for (int i = 1; i < 3; ++i)
+        {
+          ++items[i];
+        }
+      });
+  ++items[2];
+} // CC010
+void UnknownArrayPosition(int p_index)
+{
+  std::array<int, 3> items{};
+  std::jthread worker([&] { ++items[p_index]; });
+  ++items[0];
+} // partial:unresolved array element
+void VectorElementRace()
+{
+  std::vector<int> values(2);
+  std::jthread worker([&] { ++values[1]; });
+  int seen = values[1];
+} // CC010
+void VectorElementAlias()
+{
+  std::vector<long> values(3, 4);
+  auto *second = &values[1];
+  std::jthread worker([second] { ++*second; });
+  ++values[1];
+} // CC010
+void VectorElementJoined()
+{
+  std::vector<int> values(2);
+  std::jthread worker([&] { ++values[1]; });
+  worker.join();
+  ++values[1];
+} // ok
+void VectorElementGuard()
+{
+  std::vector<int> values(2);
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard guard(mutex);
+        ++values[0];
+      });
+  std::lock_guard guard(mutex);
+  ++values[0];
+} // ok
+void DistinctVectors()
+{
+  std::vector<int> first(2), second(2);
+  std::jthread worker([&] { ++first[0]; });
+  ++second[0];
+} // ok
+void PackedVector()
+{
+  std::vector<bool> bits(8);
+  std::jthread worker([&] { bits[1] = true; });
+  bits[2] = true;
+} // partial:unsupported thread container
+void ChangingVector()
+{
+  std::vector<int> values(2);
+  std::jthread worker([&] { ++values[1]; });
+  values.resize(5);
+} // partial:unknown synchronization
+struct CounterCell
+{
+  int count{};
+  void Increment()
+  {
+    ++count;
+  }
+};
+struct Counters
+{
+  CounterCell active;
+  CounterCell retired;
+  void Update()
+  {
+    active.Increment();
+  }
+};
+void NestedCounterRace()
+{
+  Counters counters;
+  std::jthread worker([&] { counters.Update(); });
+  ++counters.active.count;
+} // CC010
+void NestedCounterSiblings()
+{
+  Counters counters;
+  std::jthread worker([&] { counters.Update(); });
+  ++counters.retired.count;
+} // ok
+void NestedCounterAlias()
+{
+  Counters counters;
+  auto &target = counters.active;
+  std::jthread worker([&] { target.Increment(); });
+  counters.active.Increment();
+} // CC010
+void NestedCounterJoined()
+{
+  Counters counters;
+  std::jthread worker([&] { counters.Update(); });
+  worker.join();
+  ++counters.active.count;
+} // ok
+struct LockedCounter
+{
+  std::mutex mutex;
+  int count{};
+  void Increase()
+  {
+    std::lock_guard guard(mutex);
+    ++count;
+  }
+};
+struct CounterPair
+{
+  LockedCounter left;
+  LockedCounter right;
+};
+void NestedSameLock()
+{
+  CounterPair pair;
+  std::jthread worker([&] { pair.left.Increase(); });
+  std::lock_guard guard(pair.left.mutex);
+  ++pair.left.count;
+} // ok
+void NestedDifferentLocks()
+{
+  CounterPair pair;
+  std::jthread worker([&] { pair.left.Increase(); });
+  std::lock_guard guard(pair.right.mutex);
+  ++pair.left.count;
+} // CC010
+int &SequenceNumber()
+{
+  static int sequence = 0;
+  return sequence;
+}
+void StaticReferenceRace()
+{
+  std::jthread worker([] { ++SequenceNumber(); });
+  int seen = SequenceNumber();
+} // CC010
+void StaticReferenceJoined()
+{
+  std::jthread worker([] { ++SequenceNumber(); });
+  worker.join();
+  int seen = SequenceNumber();
+} // ok
+struct Instrumented
+{
+  std::atomic<int> hits{0};
+  int value{};
+};
+void UnprotectedWithRelaxedCounter()
+{
+  Instrumented data;
+  std::jthread worker(
+      [&]
+      {
+        data.hits.fetch_add(1, std::memory_order_relaxed);
+        ++data.value;
+      });
+  ++data.value;
+} // CC010
+void OnlyRelaxedCounterShared()
+{
+  Instrumented data;
+  std::jthread worker(
+      [&]
+      {
+        data.hits.fetch_add(1, std::memory_order_relaxed);
+        ++data.value;
+      });
+  data.hits.fetch_add(1, std::memory_order_relaxed);
+} // ok
+void RelaxedArgumentRead()
+{
+  int input{};
+  std::atomic<int> hits{0};
+  std::jthread worker([&] { hits.fetch_add(input, std::memory_order_relaxed); });
+  ++input;
+} // CC010
+void SynchronizingCounter()
+{
+  int input{};
+  std::atomic<int> hits{0};
+  std::jthread worker(
+      [&]
+      {
+        hits.fetch_add(1, std::memory_order_release);
+        ++input;
+      });
+  ++input;
+} // partial:mixed atomic synchronization
+void FillWhileReading()
+{
+  std::vector<int> data(3);
+  std::jthread worker(
+      [&]
+      {
+        for (std::size_t i = 0; i < data.size(); ++i)
+        {
+          data[i] = static_cast<int>(i);
+        }
+      });
+  int value = data[2];
+} // CC010
+void ReadByValueDuringWrite()
+{
+  std::vector<int> data(3);
+  std::jthread worker([&] { ++data[2]; });
+  int total{};
+  for (const auto value : data)
+  {
+    total += value;
+  }
+} // CC010
+void WriteThroughIteration()
+{
+  std::array<int, 3> data{};
+  std::jthread worker(
+      [&]
+      {
+        for (auto &value : data)
+        {
+          ++value;
+        }
+      });
+  int value = data[1];
+} // CC010
+void CopyAndRead()
+{
+  std::vector<int> data(2);
+  std::jthread worker(
+      [&]
+      {
+        for (auto value : data)
+        {
+          ++value;
+        }
+      });
+  int first = data[0];
+} // ok
+void LockDuringIteration()
+{
+  std::vector<int> data(2);
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        for (auto &value : data)
+        {
+          std::lock_guard held(mutex);
+          ++value;
+        }
+      });
+  std::lock_guard held(mutex);
+  int first = data[0];
+} // ok
+void GuardAfterCopy()
+{
+  std::vector<int> data(2);
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        for (auto value : data)
+        {
+          std::lock_guard held(mutex);
+          ++value;
+        }
+      });
+  std::lock_guard held(mutex);
+  ++data[0];
+} // CC010
+void OverBudgetRange()
+{
+  std::vector<int> data(65);
+  std::jthread worker(
+      [&]
+      {
+        for (auto &value : data)
+        {
+          ++value;
+        }
+      });
+  ++data[0];
+} // partial:thread control flow
+void SharedCondition()
+{
+  int value{}, warnings{};
+  const int limit = 4;
+  std::jthread worker(
+      [&]
+      {
+        if (limit > 1)
+        {
+          value = limit;
+        }
+      });
+  if (value < limit)
+  {
+    ++warnings;
+  }
+} // CC010
+void JoinedCondition()
+{
+  int value{}, warnings{};
+  std::jthread worker([&] { ++value; });
+  worker.join();
+  if (value < 4)
+  {
+    ++warnings;
+  }
+} // ok
+void SkippedComparison()
+{
+  int value{};
+  const int limit = 4;
+  std::jthread worker(
+      [&]
+      {
+        if (limit > 4)
+        {
+          ++value;
+        }
+      });
+  ++value;
+} // ok
+void ConditionalConflict(int p_count)
+{
+  int value{};
+  std::jthread worker(
+      [&]
+      {
+        if (p_count > 1)
+        {
+          ++value;
+        }
+      });
+  ++value;
+} // partial:thread control flow
+void InsertAndSize()
+{
+  std::map<std::string, int> counts;
+  counts["existing"] = 2;
+  std::jthread worker([&] { counts["new"] = 3; });
+  auto n = counts.size();
+} // CC010
+void UpdateAndSize()
+{
+  std::map<std::string, int> counts;
+  counts["existing"] = 2;
+  std::jthread worker([&] { counts["existing"] = 3; });
+  auto n = counts.size();
+} // ok
+void LockedInsertAndSize()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        counts["new"] = 3;
+      });
+  std::lock_guard lock(mutex);
+  auto n = counts.size();
+} // ok
+void MapElementRace()
+{
+  std::map<std::string, int> counts;
+  counts["a"] = 1;
+  std::jthread worker([&] { ++counts["a"]; });
+  ++counts["a"];
+} // CC010
+void MapDistinctElements()
+{
+  std::map<std::string, int> counts;
+  counts["a"] = 1;
+  counts["b"] = 1;
+  std::jthread worker([&] { ++counts["a"]; });
+  ++counts["b"];
+} // ok
+void MapUnknownKey(const std::string &p_key)
+{
+  std::map<std::string, int> counts;
+  std::jthread worker([&] { ++counts[p_key]; });
+  auto n = counts.size();
+} // partial:unknown map key
+void MapWorkerReadsBeforeLock()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        auto n = counts.size();
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  std::lock_guard lock(mutex);
+  ++counts["x"];
+} // CC010
+void MapParentReadsAfterLock()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  {
+    std::lock_guard lock(mutex);
+    ++counts["x"];
+  }
+  auto n = counts.size();
+} // ok
+void MapAfterJoin()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  worker.join();
+  std::lock_guard lock(mutex);
+  ++counts["x"];
+  auto n = counts.size();
+} // ok
+std::atomic<int> counters[2]{};
+void RelaxedReceiverRead()
+{
+  int index{};
+  std::jthread worker([&] { counters[index].fetch_add(1, std::memory_order_relaxed); });
+  index = 1;
+} // CC010
+void RelaxedReceiverJoined()
+{
+  int index{};
+  std::jthread worker([&] { counters[index].fetch_add(1, std::memory_order_relaxed); });
+  worker.join();
+  index = 1;
+} // ok
+void UnorderedInsertionAndSize()
+{
+  std::map<std::string, int> counts;
+  std::mutex a, b;
+  b.lock();
+  std::jthread first(
+      [&]
+      {
+        std::scoped_lock lock(a, b);
+        ++counts["x"];
+      });
+  std::jthread second(
+      [&]
+      {
+        std::lock_guard lock(a);
+        ++counts["x"];
+      });
+  auto n = counts.size();
+  b.unlock();
+} // CC010
+void JoinedMapLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread first(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  std::jthread second(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  second.join();
+  auto n = counts.size();
+} // ok
+void LookupBeforeReaderLaunch()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread first(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  {
+    std::lock_guard lock(mutex);
+    ++counts["x"];
+  }
+  std::jthread reader([&] { auto n = counts.size(); });
+} // ok
+int Touch(std::map<std::string, int> &p_counts, std::mutex &p_mutex)
+{
+  std::lock_guard lock(p_mutex);
+  ++p_counts["x"];
+  return 0;
+}
+std::size_t SizeBeforeLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return counts.size() << Touch(counts, mutex);
+} // CC010
+int SizeAfterLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return Touch(counts, mutex) >> counts.size();
+} // ok
+std::size_t UnorderedLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return counts.size() + Touch(counts, mutex);
+} // partial:unordered map evaluation
+std::size_t Combine(int p_offset, std::size_t p_size)
+{
+  return p_size + p_offset;
+}
+std::size_t UnorderedArguments()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  return Combine(Touch(counts, mutex), counts.size());
+} // partial:unordered map evaluation
+void UnorderedWorkerArguments()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  std::jthread reader(Combine, Touch(counts, mutex), counts.size());
+} // partial:unordered map evaluation
+void OrderedWorkerArguments()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread worker([&] { Touch(counts, mutex); });
+  std::jthread reader{Combine, Touch(counts, mutex), counts.size()};
+} // ok

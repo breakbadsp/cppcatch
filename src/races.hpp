@@ -1,7 +1,11 @@
 #pragma once
 #include "ir.hpp"
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace cppcatch
 {
@@ -20,19 +24,36 @@ struct Access
   int step_{};
   bool write_{};
   std::set<int> locks_;
-  int external_type_{};
+  std::string external_type_{};
   bool reference_{};
   int field_{};
   std::optional<uint64_t> index_{};
   Location call_{};
+  bool conditional_{};
+  std::optional<size_t> insertion_{}; // Key for a possible map structure write.
+};
+inline constexpr size_t kMaxAccesses = 1024;
+struct ThreadCall
+{
+  int function_{};
+  Location at_;
+  int worker_{};
+  int step_{};
+  std::set<int> locks_;
+  std::vector<Access> arguments_;
 };
 struct ThreadTrace
 {
   // Worker zero is the launching thread. Only its operations have a fixed step.
   std::vector<Worker> workers_{{}};
   std::vector<Access> accesses_;
+  std::vector<ThreadCall> calls_;
+  std::set<int> flags_;
+  std::map<int, unsigned> parameters_;
   std::string gap_;
   bool candidate_{};
 };
-std::vector<Finding> CheckRaces(ThreadTrace &p_trace);
+using ThreadTraces = std::map<int, ThreadTrace>;
+std::vector<Finding> CheckRaces(ThreadTrace &p_trace, const ThreadTraces &p_traces,
+                                const std::set<int> &p_ambiguous);
 } // namespace cppcatch
