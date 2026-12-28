@@ -773,7 +773,7 @@ int WeakOwner()
   auto s = w.lock();
   p.reset();
   return *r;
-} // partial:opaque call
+} // ok
 int LaterArg()
 {
   int *p = new int{65};

@@ -19,6 +19,7 @@ enum class Kind
   Raw,
   Unique,
   Shared,
+  Weak,
   Borrow,
   String,
   Reference
@@ -90,7 +91,9 @@ enum class Op
   // A new string of the same length as its source.
   SameLength,
   // Compares a text with a literal. Zero means equal.
-  Match
+  Match,
+  Expired,
+  LockWeak
 };
 struct Instruction
 {

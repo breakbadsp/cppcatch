@@ -478,7 +478,9 @@ void Engine::Enter(State &p_state, int p_id, int p_destination, const std::vecto
     }
     auto &source = p_state.slots_[p_args[i]];
     p_state.slots_[slot] = source;
-    if (param.kind_ == Kind::Unique)
+    // Lowering already constructed the by-value argument, including any copy
+    // from a named owner. Its temporary and the parameter are one owner.
+    if (Owner(param.kind_))
     {
       source = {};
     }
@@ -657,6 +659,14 @@ void Engine::SetOwner(State &p_state, int p_slot, Value p_value, const Instructi
     p_value.owns_ = true;
     p_value.shared_ = p_op.kind_ == Kind::Shared;
     Remember(block, p_op.at_, p_op.op_ == Op::Move ? "ownership moved" : "ownership acquired");
+  }
+  else if (p_op.text_ == "adopt" && p_value.integer_ == 0)
+  {
+    // shared_ptr<T>(static_cast<T *>(nullptr)) owns a control block, even
+    // though get() is null. The nullptr_t overload creates an empty handle.
+    p_value.group_ = p_state.next_group_++;
+    p_value.owns_ = true;
+    p_value.shared_ = true;
   }
   p_state.slots_[p_slot] = p_value;
   if (old.owns_)
@@ -2648,12 +2658,42 @@ void Engine::Execute(State &p_state, const Instruction &p_op)
         Size(p_state, source, p_op.kind_, p_op.at_);
       }
       slots[out] = Borrow(slots[source]);
+      if (p_op.kind_ == Kind::Weak && p_op.op_ == Op::Move && out != source)
+      {
+        slots[source] = Value{.integer_ = 0};
+      }
       if (p_op.kind_ == Kind::Raw)
       {
         InvalidateAliases(p_state, numbers_, out);
       }
     }
     break;
+  case Op::Expired:
+  case Op::LockWeak:
+  {
+    // A weak observer names a control block even after its allocation dies.
+    // Only an existing strong slot may supply the ownership acquired by lock().
+    const auto holder =
+        std::ranges::find_if(slots, [&](const Value &p_value)
+                             { return a.group_ && p_value.owns_ && p_value.group_ == a.group_; });
+    const bool expired = holder == slots.end();
+    if (expired && a.integer_ != 0 &&
+        (!a.group_ || !a.target_ || p_state.memory_[a.target_].unknown_ ||
+         p_state.memory_[a.target_].external_))
+    {
+      Abandon(p_state, "unknown weak ownership");
+      break;
+    }
+    if (p_op.op_ == Op::Expired || expired)
+    {
+      slots[out] = Value{.integer_ = p_op.op_ == Op::Expired && expired};
+    }
+    else
+    {
+      SetOwner(p_state, out, *holder, p_op);
+    }
+    break;
+  }
   case Op::Borrow:
     slots[out] = Borrow(a);
     if (a.target_)
