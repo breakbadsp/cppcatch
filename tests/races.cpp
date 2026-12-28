@@ -2129,7 +2129,7 @@ void MapWorkerReadsBeforeLock()
       });
   std::lock_guard lock(mutex);
   ++counts["x"];
-} // partial:unordered map insertion
+} // CC010
 void MapParentReadsAfterLock()
 {
   std::map<std::string, int> counts;
@@ -2145,7 +2145,7 @@ void MapParentReadsAfterLock()
     ++counts["x"];
   }
   auto n = counts.size();
-} // partial:unordered map insertion
+} // ok
 void MapAfterJoin()
 {
   std::map<std::string, int> counts;
@@ -2179,6 +2179,7 @@ void UnorderedInsertionAndSize()
 {
   std::map<std::string, int> counts;
   std::mutex a, b;
+  b.lock();
   std::jthread first(
       [&]
       {
@@ -2191,6 +2192,6 @@ void UnorderedInsertionAndSize()
         std::lock_guard lock(a);
         ++counts["x"];
       });
-  std::lock_guard lock(b);
   auto n = counts.size();
-} // partial:unordered map insertion
+  b.unlock();
+} // CC010

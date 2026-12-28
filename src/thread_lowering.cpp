@@ -174,8 +174,7 @@ private:
   struct MapEntry
   {
     size_t index_;
-    int worker_;
-    std::set<int> locks_;
+    std::set<int> visitors_;
   };
   std::map<const VarDecl *, std::map<std::string, MapEntry>> maps_;
   bool SequenceLocal(const VarDecl &p_var, ExprPtr p_init);
@@ -526,21 +525,19 @@ Object Builder::Subscript(const Lane &p_lane, const CXXOperatorCallExpr &p_op)
       return {};
     }
     auto &keys = map->second;
-    const auto [entry, inserted] =
-        keys.try_emplace(text->getBytes().str(), keys.size(), p_lane.id_, p_lane.locks_);
-    const auto &first = entry->second;
-    // A worker is visited at launch, but a competing guarded subscript may
-    // actually insert first. Then neither site is a definite structure write.
-    // Without a common lock, the two subscripts already race on the structure.
-    if (first.worker_ && first.worker_ != p_lane.id_ && !trace_.workers_[first.worker_].join_ &&
-        std::ranges::any_of(first.locks_,
-                            [&](int p_lock) { return p_lane.locks_.contains(p_lock); }))
+    auto &entry = keys.try_emplace(text->getBytes().str(), MapEntry{keys.size(), {}}).first->second;
+    // Traversal order across overlapping workers does not determine the
+    // inserter. Each worker can insert until a prior lookup is ordered first.
+    const bool known = std::ranges::any_of(
+        entry.visitors_, [&](int p_worker)
+        { return !p_worker || p_worker == p_lane.id_ || trace_.workers_[p_worker].join_; });
+    entry.visitors_.insert(p_lane.id_);
+    Record(p_lane, key, p_op.getExprLoc(), !known);
+    if (!known && trace_.gap_.empty())
     {
-      Gap("unordered map insertion");
-      return {};
+      trace_.accesses_.back().insertion_ = entry.index_;
     }
-    Record(p_lane, key, p_op.getExprLoc(), inserted);
-    key.index_ = first.index_;
+    key.index_ = entry.index_;
     return key;
   }
   if (seq == sequences_.end() || key.field_ || key.index_ || index->isValueDependent())

@@ -143,10 +143,11 @@ counter, and simple range loops over local sequences, can visit up to 64
 elements. The analyzer tracks direct indices in local arithmetic
 `std::array` and fixed-size uses of `std::vector`. It distinguishes inserting
 a new literal key in a local `std::map<std::string, T>` with arithmetic values
-from accessing a previously inserted element. Concurrent guarded insertions
-of the same new key can leave the insertion order unknown. Dynamic keys,
-packed vector booleans and structural changes to a vector can also prevent
-a verdict.
+from accessing a previously inserted element. Each overlapping worker can
+insert until a prior lookup is known to have occurred. A lookup under a
+common mutex establishes the key for later reads in the same thread.
+Dynamic keys, packed vector booleans and structural changes to a vector
+can prevent a verdict.
 
 For local `make_shared` and `make_unique` results created before the first
 launch in the outer scope, CC010 follows dereferences, fields, `get()` aliases

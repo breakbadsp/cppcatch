@@ -1,6 +1,7 @@
 #include "races.hpp"
 #include <algorithm>
 #include <format>
+#include <tuple>
 
 namespace cppcatch
 {
@@ -166,6 +167,21 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace, const ThreadTraces &p_trac
     group.push_back(&access);
   }
   std::map<int, std::vector<const Access *>> prior;
+  // A locked lookup either inserts or observes an earlier insertion. A
+  // competing lookup under the same lock cannot insert concurrently with
+  // a later size read in this worker, whichever lookup took the lock first.
+  std::map<std::tuple<int, size_t, int>, const Access *> insertions;
+  const auto may_write = [&](const Access &p_writer, const Access &p_other)
+  {
+    if (!p_writer.insertion_)
+    {
+      return p_writer.write_;
+    }
+    const auto it = insertions.find({p_writer.object_, *p_writer.insertion_, p_other.worker_});
+    return it == insertions.end() || it->second->step_ >= p_other.step_ ||
+           std::ranges::none_of(it->second->locks_,
+                                [&](int p_lock) { return p_writer.locks_.contains(p_lock); });
+  };
   std::set<int> reported;
   for (const auto &access : p_trace.accesses_)
   {
@@ -173,10 +189,15 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace, const ThreadTraces &p_trac
     {
       continue;
     }
+    if (access.insertion_)
+    {
+      insertions.emplace(std::tuple{access.object_, *access.insertion_, access.worker_}, &access);
+    }
     auto &earlier = prior[access.object_];
     for (const auto *other : earlier)
     {
-      if ((!other->write_ && !access.write_) || !Concurrent(p_trace, *other, access) ||
+      if ((!may_write(*other, access) && !may_write(access, *other)) ||
+          !Concurrent(p_trace, *other, access) ||
           std::ranges::any_of(other->locks_,
                               [&](int p_id) { return access.locks_.contains(p_id); }))
       {

@@ -30,6 +30,7 @@ struct Access
   std::optional<uint64_t> index_{};
   Location call_{};
   bool conditional_{};
+  std::optional<size_t> insertion_{}; // Key for a possible map structure write.
 };
 inline constexpr size_t kMaxAccesses = 1024;
 struct ThreadCall
