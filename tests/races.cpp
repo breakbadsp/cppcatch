@@ -2195,3 +2195,38 @@ void UnorderedInsertionAndSize()
   auto n = counts.size();
   b.unlock();
 } // CC010
+void JoinedMapLookup()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread first(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  std::jthread second(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  second.join();
+  auto n = counts.size();
+} // ok
+void LookupBeforeReaderLaunch()
+{
+  std::map<std::string, int> counts;
+  std::mutex mutex;
+  std::jthread first(
+      [&]
+      {
+        std::lock_guard lock(mutex);
+        ++counts["x"];
+      });
+  {
+    std::lock_guard lock(mutex);
+    ++counts["x"];
+  }
+  std::jthread reader([&] { auto n = counts.size(); });
+} // ok

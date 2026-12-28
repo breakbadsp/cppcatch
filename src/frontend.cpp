@@ -9,6 +9,7 @@
 #include <clang/AST/Mangle.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/StmtCXX.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Tooling/CommonOptionsParser.h>
@@ -3999,6 +4000,14 @@ class Action final : public ASTFrontendAction
 public:
   explicit Action(Linker &p_linker) : linker_(&p_linker)
   {
+  }
+  bool PrepareToExecuteAction(CompilerInstance &p_compiler) override
+  {
+    // A concurrent append can overwrite the terminator of a mapped input
+    // while Clang is still lexing it. Request owned buffers for user files.
+    p_compiler.setSourceManager(llvm::makeIntrusiveRefCnt<SourceManager>(
+        p_compiler.getDiagnostics(), p_compiler.getFileManager(), /*UserFilesAreVolatile=*/true));
+    return true;
   }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override
   {

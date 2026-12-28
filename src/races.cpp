@@ -1,7 +1,6 @@
 #include "races.hpp"
 #include <algorithm>
 #include <format>
-#include <tuple>
 
 namespace cppcatch
 {
@@ -169,18 +168,26 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace, const ThreadTraces &p_trac
   std::map<int, std::vector<const Access *>> prior;
   // A locked lookup either inserts or observes an earlier insertion. A
   // competing lookup under the same lock cannot insert concurrently with
-  // a later size read in this worker, whichever lookup took the lock first.
-  std::map<std::tuple<int, size_t, int>, const Access *> insertions;
+  // a later size read ordered after that lookup, whichever took the lock first.
+  std::map<std::pair<int, size_t>, std::vector<const Access *>> insertions;
   const auto may_write = [&](const Access &p_writer, const Access &p_other)
   {
     if (!p_writer.insertion_)
     {
       return p_writer.write_;
     }
-    const auto it = insertions.find({p_writer.object_, *p_writer.insertion_, p_other.worker_});
-    return it == insertions.end() || it->second->step_ >= p_other.step_ ||
-           std::ranges::none_of(it->second->locks_,
-                                [&](int p_lock) { return p_writer.locks_.contains(p_lock); });
+    const auto &lookups = insertions.at({p_writer.object_, *p_writer.insertion_});
+    return std::ranges::none_of(lookups,
+                                [&](const Access *p_lookup)
+                                {
+                                  // A join or a subsequent launch carries the lookup's ordering to
+                                  // another worker. No worker has more than one candidate per key.
+                                  return p_lookup->step_ < p_other.step_ &&
+                                         !Concurrent(p_trace, *p_lookup, p_other) &&
+                                         std::ranges::any_of(
+                                             p_lookup->locks_, [&](int p_lock)
+                                             { return p_writer.locks_.contains(p_lock); });
+                                });
   };
   std::set<int> reported;
   for (const auto &access : p_trace.accesses_)
@@ -191,7 +198,7 @@ std::vector<Finding> CheckRaces(ThreadTrace &p_trace, const ThreadTraces &p_trac
     }
     if (access.insertion_)
     {
-      insertions.emplace(std::tuple{access.object_, *access.insertion_, access.worker_}, &access);
+      insertions[{access.object_, *access.insertion_}].push_back(&access);
     }
     auto &earlier = prior[access.object_];
     for (const auto *other : earlier)
