@@ -1,4 +1,5 @@
 #include "thread_lowering.hpp"
+#include "evidence.hpp"
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/CXXInheritance.h>
 #include <clang/AST/DeclCXX.h>
@@ -148,8 +149,8 @@ struct Lane
 class Builder final
 {
 public:
-  Builder(const ASTContext &p_context, const ThreadSymbol &p_symbol)
-      : context_(&p_context), symbol_(&p_symbol)
+  Builder(const ASTContext &p_context, const ThreadSymbol &p_symbol, bool p_evidence)
+      : context_(&p_context), symbol_(&p_symbol), evidence_(p_evidence)
   {
   }
   ThreadTrace Run(const FunctionDecl &p_function, bool p_root);
@@ -158,6 +159,7 @@ private:
   const ASTContext *context_;
   ThreadTrace trace_;
   const ThreadSymbol *symbol_;
+  bool evidence_;
   std::map<std::pair<Object, int>, int> objects_;
   void Summarize(const FunctionDecl &p_function);
   void Defer(const Lane &p_lane, const FunctionDecl &p_fn);
@@ -213,7 +215,13 @@ private:
   Location At(SourceLocation p_at) const
   {
     const auto loc = context_->getSourceManager().getPresumedLoc(p_at);
-    return loc.isValid() ? Location{loc.getFilename(), loc.getLine(), loc.getColumn()} : Location{};
+    if (!loc.isValid())
+    {
+      return {};
+    }
+    return {evidence_ ? Evidence::Absolute(context_->getSourceManager(), loc.getFilename())
+                      : loc.getFilename(),
+            loc.getLine(), loc.getColumn()};
   }
   Object Resolve(const Lane &p_lane, ExprPtr p_expr);
   Object Member(const Lane &p_lane, const MemberExpr &p_expr, unsigned p_depth = 0) const;
@@ -247,6 +255,11 @@ private:
         !trace_.parameters_.contains(id))
     {
       Gap("unresolved lock identity");
+    }
+    if (evidence_ && p_key.base_)
+    {
+      trace_.lock_names_.try_emplace(id, p_key.field_ ? p_key.field_->getNameAsString()
+                                                      : p_key.base_->getNameAsString());
     }
     return id;
   }
@@ -893,6 +906,11 @@ void Builder::Launch(Lane &p_parent, const VarDecl &p_handle, const CXXConstruct
   {
     fn = dyn_cast<FunctionDecl>(ref->getDecl());
   }
+  // Focus must retain the launcher even if argument binding stops the trace.
+  if (evidence_ && fn)
+  {
+    trace_.callees_.insert((*symbol_)(*fn));
+  }
   if (!fn || fn->getNumParams() + 1 != p_ctor.getNumArgs())
   {
     return Gap("unresolved worker");
@@ -1054,6 +1072,10 @@ void Builder::Helper(Lane &p_lane, const CallExpr &p_call, int p_depth)
 {
   const auto *callee = p_call.getDirectCallee();
   const auto *fn = callee && callee->getDefinition() ? callee->getDefinition() : callee;
+  if (evidence_ && fn && !fn->isInStdNamespace())
+  {
+    trace_.callees_.insert((*symbol_)(*fn));
+  }
   if (!fn || fn->isVariadic() || fn->isInStdNamespace() || isa<CXXOperatorCallExpr>(p_call) ||
       fn->getNumParams() != p_call.getNumArgs())
   {
@@ -1180,7 +1202,9 @@ void Builder::Method(Lane &p_lane, const CXXMemberCallExpr &p_call, int p_depth)
     {
       return Gap("unknown join");
     }
-    trace_.workers_[p_lane.threads_.at(handle)].join_ = ++step_;
+    auto &worker = trace_.workers_[p_lane.threads_.at(handle)];
+    worker.join_ = ++step_;
+    worker.join_at_ = At(p_call.getExprLoc());
     p_lane.threads_.erase(handle);
     return;
   }
@@ -1427,7 +1451,9 @@ void Builder::Block(Lane &p_lane, const CompoundStmt &p_body, int p_depth)
     {
       return Gap("unjoined thread");
     }
-    trace_.workers_[p_lane.threads_.at(*handle)].join_ = ++step_;
+    auto &worker = trace_.workers_[p_lane.threads_.at(*handle)];
+    worker.join_ = ++step_;
+    worker.join_at_ = At(p_body.getRBracLoc());
     p_lane.threads_.erase(*handle);
   }
   for (auto id : guards)
@@ -1939,8 +1965,8 @@ ThreadTrace Builder::Run(const FunctionDecl &p_function, bool p_root)
 }
 } // namespace
 ThreadTrace LowerThreads(const clang::ASTContext &p_context, const clang::FunctionDecl &p_function,
-                         const ThreadSymbol &p_symbol, bool p_root)
+                         const ThreadSymbol &p_symbol, bool p_root, bool p_evidence)
 {
-  return Builder(p_context, p_symbol).Run(p_function, p_root);
+  return Builder(p_context, p_symbol, p_evidence).Run(p_function, p_root);
 }
 } // namespace cppcatch

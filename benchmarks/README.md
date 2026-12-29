@@ -155,3 +155,25 @@ TSan run on a positive gets up to five attempts in total, with retries printed.
 Every safe control must be silent on the first run. These checks exercise
 specific inputs and schedules. They cannot establish sanitizer parity or
 production false-positive rates.
+
+## Paired review experiment
+
+Generate six unsafe examples and their safe counterparts offline. Each appears
+with source alone, source and ordinary diagnostics, and source and evidence.
+
+```sh
+python3 benchmarks/evidence_review.py generate --out-dir build/review
+python3 benchmarks/evidence_review.py score --key build/review/key.json --answers build/review/answers.jsonl
+```
+
+Give the same model one line of `bundle.jsonl` per fresh context, with the same
+budget. Keep `key.json` private. Collect one JSON line per answer, for example
+`{"id":"<item id>","verdict":"unsafe"}`. The other verdicts are `safe` and
+`abstain`. The harness makes no model calls. Temporary paths and argument
+hashes are normalized for repeatability, so these bundles are unsuitable for
+freshness checks.
+
+Report unsafe detections and safe acceptances separately. `paired_exact`
+requires both judgments to be correct. Missing answers and abstentions never
+earn credit. Inspect the explanations separately before attributing a score
+change to ownership reasoning. Six pairs are a pilot.

@@ -12,5 +12,5 @@ namespace cppcatch
 {
 using ThreadSymbol = std::function<int(const clang::NamedDecl &)>;
 ThreadTrace LowerThreads(const clang::ASTContext &p_context, const clang::FunctionDecl &p_function,
-                         const ThreadSymbol &p_symbol, bool p_root);
+                         const ThreadSymbol &p_symbol, bool p_root, bool p_evidence);
 } // namespace cppcatch

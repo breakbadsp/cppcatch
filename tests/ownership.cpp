@@ -1,4 +1,5 @@
 #include "ir.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <format>
@@ -68,8 +69,20 @@ bool Check(unsigned p_path, bool p_lock)
   emit(Op::Drop, 0, 1);
   emit(Op::Return, 0, 0);
   const auto report = Analyze(program, 1);
+  const auto evidence = Analyze(program, 1, false, true);
+  if (evidence.findings_ != report.findings_ || evidence.gaps_ != report.gaps_ ||
+      evidence.skipped_ != report.skipped_ || !report.paths_.empty() ||
+      evidence.paths_.size() != 1 || evidence.paths_.front().events_.empty() ||
+      evidence.paths_.front().truncated_ || evidence.truncated_)
+  {
+    return false;
+  }
   const bool live = holds[1] || holds[2];
-  return report.gaps_.empty() &&
+  const auto &events = evidence.paths_.front().events_;
+  const auto use = std::ranges::find(events, "use", &EvidenceEvent::action_);
+  const auto release = std::ranges::find(events, "release_final", &EvidenceEvent::action_);
+  return use != events.end() && release != events.end() && use->target_ == release->target_ &&
+         (use < release) == live && report.gaps_.empty() &&
          (live ? report.findings_.empty()
                : report.findings_.size() == 1 && report.findings_.front().rule_ == 1);
 }

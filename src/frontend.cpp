@@ -1,3 +1,4 @@
+#include "evidence.hpp"
 #include "ir.hpp"
 #include "library.hpp"
 #include "thread_lowering.hpp"
@@ -30,6 +31,35 @@ namespace cl = llvm::cl;
 cl::OptionCategory category("CppCatch options");
 cl::opt<bool> json("json", cl::desc("Emit JSON findings and per-function coverage"),
                    cl::cat(category));
+cl::opt<bool>
+    evidence("evidence",
+             cl::desc("Emit JSON findings, lifetime paths, aliases, race accesses and coverage"),
+             cl::cat(category));
+cl::opt<std::string> focus("focus", cl::value_desc("selector"),
+                           cl::desc("With --evidence, select a function, Function::local or "
+                                    "definition file:line and visible callers"),
+                           cl::cat(category));
+cl::extrahelp examples(R"(
+Analyze saved sources together. Use -p for the directory containing compile_commands.json
+or pass compiler flags after --. Build imported modules first.
+  cppcatch --json app.cpp -- -std=c++20
+  cppcatch -p build --headers --evidence --focus=Dispatch app.cpp factory.cpp > before.json
+
+For a coding agent, include the source or patch with the evidence. Follow each
+guarded path separately. Check aliases at release, pending callbacks and worker
+accesses. Use qualified names or a definition file:line[:column] relative to the
+current directory or absolute. Omit --focus for a full review of the inputs.
+
+After editing, rerun with the same files and flags, saving after.json. Compare
+trusted reports with cppcatch-evidence-diff before.json after.json (installed)
+or python3 tools/evidence_diff.py before.json after.json (source tree).
+Inspect incomplete_reasons before treating a missing finding as resolved.
+
+Exit codes for cppcatch
+  0  No findings in the selected roots. Check coverage and truncation.
+  1  Findings present. The report is still usable.
+  2  Invocation or parse error, or no match for --focus.
+)");
 cl::opt<bool> trace("trace", cl::desc("Print path events to stderr"), cl::cat(category));
 cl::opt<bool> dump("dump-ir", cl::desc("Print lowered instructions to stderr"), cl::cat(category));
 cl::opt<bool> headers("headers", cl::desc("Analyze definitions in project headers"),
@@ -185,6 +215,7 @@ struct Loop
 // or member keeps one number, so a call can reach a body in another source file.
 struct Linker
 {
+  Evidence evidence_;
   Program program_;
   ThreadTraces threads_;
   std::map<std::string, int> functions_, globals_, fields_;
@@ -353,7 +384,9 @@ Location Lower::At(SourceLocation p_location) const
   {
     return fn_ ? fn_->at_ : Location{};
   }
-  return {source.getFilename(), source.getLine(), source.getColumn()};
+  return {evidence ? Evidence::Absolute(context_->getSourceManager(), source.getFilename())
+                   : source.getFilename(),
+          source.getLine(), source.getColumn()};
 }
 int Lower::Link(const NamedDecl &p_decl, std::map<std::string, int> &p_known, int &p_next)
 {
@@ -660,6 +693,10 @@ Slot Lower::Field(Slot p_base, const ValueDecl &p_field, SourceLocation p_at, in
   {
     Gap(p_at, "unresolved field");
     return slot;
+  }
+  if (evidence)
+  {
+    fn_->names_[slot] = p_field.getQualifiedNameAsString();
   }
   auto &op = Emit(Op::Field, p_at, slot, p_base);
   op.number_ = id->second;
@@ -3353,6 +3390,10 @@ Slot Lower::LowerCall(const CallExpr &p_call, bool p_bind, bool p_write)
   auto &op = Emit(visible ? Op::Call : Op::Opaque, at, out);
   op.number_ = visible ? Id(*callee) : 0;
   op.origin_ = callee ? Id(*callee) : 0;
+  if (evidence && callee)
+  {
+    op.text_ = callee->getQualifiedNameAsString();
+  }
   // An address of incomplete or void type is often only a key.
   for (unsigned i = offset; prototype && i < p_call.getNumArgs() && i < args.size(); ++i)
   {
@@ -3720,7 +3761,7 @@ void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
       }
       return global;
     };
-    auto trace = LowerThreads(*context_, p_decl, symbol, fn_->root_);
+    auto trace = LowerThreads(*context_, p_decl, symbol, fn_->root_, evidence);
     if (trace.candidate_ || shared)
     {
       linker_->threads_.emplace(id, std::move(trace));
@@ -3736,6 +3777,7 @@ void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
   locals_.clear();
   failed_ = false;
   const auto result = p_decl.getReturnType();
+  fn_->boolean_result_ = result->isBooleanType();
   fn_->result_ = result->isReferenceType() ? Kind::Reference : Classify(result);
   result_ = Fresh();
   if (captures_.contains(&p_decl))
@@ -3799,10 +3841,27 @@ void Lower::BuildFunction(const FunctionDecl &p_decl, bool p_root)
   }
   if (self_)
   {
+    fn_->has_receiver_ = true;
     fn_->parameters_.push_back({self_, Kind::Raw, false});
     Emit(Op::Local, p_decl.getLocation(), self_).family_ = Family::External;
   }
   Body(p_decl.getBody());
+  if (evidence)
+  {
+    for (const auto &[decl, slot] : slots_)
+    {
+      if (slot && decl->getIdentifier())
+      {
+        auto &name = fn_->names_[slot];
+        const auto label = decl->getNameAsString();
+        if (name.empty() || label < name)
+        {
+          name = label;
+        }
+      }
+    }
+    linker_->evidence_.Observe(id, p_decl);
+  }
   const auto at = p_decl.getEndLoc();
   if (failed_)
   {
@@ -3874,15 +3933,15 @@ struct Results
   std::set<Finding> findings_;
   llvm::json::Array coverage_, races_;
   int skipped_{}, partial_{}, count_{};
-  void Record(const Function &p_fn, const Report &p_report);
+  void Record(const Function &p_fn, const Report &p_report, Evidence &p_evidence, int p_id);
   void Merge();
-  void Print(int p_status);
+  void Print(int p_status, Evidence &p_evidence);
 };
 std::string Format(const Location &p_at)
 {
   return std::format("{}:{}:{}", p_at.file_, p_at.line_, p_at.column_);
 }
-void Results::Record(const Function &p_fn, const Report &p_report)
+void Results::Record(const Function &p_fn, const Report &p_report, Evidence &p_evidence, int p_id)
 {
   ++count_;
   findings_.insert(p_report.findings_.begin(), p_report.findings_.end());
@@ -3915,6 +3974,10 @@ void Results::Record(const Function &p_fn, const Report &p_report)
                                          {"at", Format(p_fn.at_)},
                                          {"status", status},
                                          {"reasons", std::move(gaps)}});
+  if (evidence)
+  {
+    p_evidence.Memory(*coverage_.back().getAsObject(), p_id, p_report);
+  }
 }
 // A function is analyzed alone and again inside each caller, which can show one
 // defect twice. The report that knows where the object came from says more.
@@ -3940,7 +4003,7 @@ void Results::Merge()
     }
   }
 }
-void Results::Print(int p_status)
+void Results::Print(int p_status, Evidence &p_evidence)
 {
   llvm::json::Array findings;
   for (const auto &bug : findings_)
@@ -3966,11 +4029,15 @@ void Results::Print(int p_status)
   }
   if (json)
   {
-    llvm::outs() << llvm::json::Value(llvm::json::Object{{"parse_error", p_status != 0},
-                                                         {"functions", std::move(coverage_)},
-                                                         {"race_coverage", std::move(races_)},
-                                                         {"findings", std::move(findings)}})
-                 << "\n";
+    llvm::json::Object report{{"parse_error", p_status != 0},
+                              {"functions", std::move(coverage_)},
+                              {"race_coverage", std::move(races_)},
+                              {"findings", std::move(findings)}};
+    if (evidence)
+    {
+      p_evidence.Finish(report, focus, headers);
+    }
+    llvm::outs() << llvm::json::Value(std::move(report)) << "\n";
   }
   else
   {
@@ -4009,6 +4076,13 @@ public:
         p_compiler.getDiagnostics(), p_compiler.getFileManager(), /*UserFilesAreVolatile=*/true));
     return true;
   }
+  void EndSourceFileAction() override
+  {
+    if (evidence)
+    {
+      linker_->evidence_.Inputs(getCompilerInstance());
+    }
+  }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override
   {
     return std::make_unique<Consumer>(*linker_);
@@ -4028,9 +4102,12 @@ public:
 };
 void Check(Linker &p_linker, Results &p_results)
 {
+  const auto selected =
+      focus.empty() ? std::set<int>{}
+                    : p_linker.evidence_.Select(p_linker.program_, p_linker.threads_, focus);
   for (const auto &[id, fn] : p_linker.program_)
   {
-    if (!fn.root_)
+    if (!fn.root_ || (!focus.empty() && !selected.contains(id)))
     {
       continue;
     }
@@ -4043,7 +4120,7 @@ void Check(Linker &p_linker, Results &p_results)
                                     op.text_, op.out_, op.a_, op.b_, op.number_);
       }
     }
-    p_results.Record(fn, Analyze(p_linker.program_, id, trace));
+    p_results.Record(fn, Analyze(p_linker.program_, id, trace, evidence), p_linker.evidence_, id);
     const auto thread = p_linker.threads_.find(id);
     if (thread == p_linker.threads_.end() || !thread->second.candidate_)
     {
@@ -4058,6 +4135,10 @@ void Check(Linker &p_linker, Results &p_results)
                            {"workers", static_cast<int>(t.workers_.size() - 1)},
                            {"status", t.gap_.empty() ? "checked" : "unsupported"},
                            {"reason", t.gap_}});
+    if (evidence)
+    {
+      p_linker.evidence_.Threads(*p_results.races_.back().getAsObject(), t);
+    }
     if (!json && !t.gap_.empty())
     {
       llvm::errs() << Format(fn.at_) << " " << fn.name_ << " race analysis unsupported (" << t.gap_
@@ -4080,13 +4161,41 @@ int Run(int p_count, const char **p_values)
   tool.appendArgumentsAdjuster(tooling::getInsertArgumentAdjuster(
       "-resource-dir=" CPPCATCH_RESOURCE_DIR, tooling::ArgumentInsertPosition::BEGIN));
   Factory factory;
+  if (focus.getNumOccurrences() && focus.empty())
+  {
+    llvm::errs() << "--focus requires a nonempty selector\n";
+    return 2;
+  }
+  if (!focus.empty() && !evidence)
+  {
+    llvm::errs() << "--focus requires --evidence\n";
+    return 2;
+  }
+  if (evidence)
+  {
+    json = true;
+    tool.appendArgumentsAdjuster(
+        [&factory](const tooling::CommandLineArguments &p_args, llvm::StringRef)
+        {
+          factory.linker_.evidence_.Arguments(p_args);
+          return p_args;
+        });
+  }
   const int status = tool.run(&factory);
   factory.linker_.Separate();
+  factory.linker_.evidence_.IndexFiles();
   Results results;
   Check(factory.linker_, results);
   results.Merge();
-  results.Print(status);
-  if (status)
+  results.Print(status, factory.linker_.evidence_);
+  const bool missing = !focus.empty() && !results.count_;
+  if (missing)
+  {
+    llvm::errs() << "No matching analysis root for --focus=" << focus
+                 << ". Check the qualified name or definition location, include the defining "
+                    "source and use --headers for header definitions.\n";
+  }
+  if (status || missing)
   {
     return 2;
   }

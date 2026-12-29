@@ -153,6 +153,9 @@ struct Function
   std::vector<SharedArray> arrays_;
   // The source file that holds the body, or zero for one from a header.
   int unit_{};
+  std::map<Slot, std::string> names_{};
+  bool boolean_result_{};
+  bool has_receiver_{};
 };
 using Program = std::map<int, Function>;
 struct Note
@@ -160,6 +163,22 @@ struct Note
   Location at_;
   std::string text_;
   auto operator<=>(const Note &) const = default;
+};
+struct EvidenceEvent
+{
+  Location at_;
+  std::string function_, action_, symbol_;
+  int target_{}, group_{};
+  std::vector<std::string> aliases_{};
+  std::string receiver_{};
+  auto operator<=>(const EvidenceEvent &) const = default;
+};
+struct EvidencePath
+{
+  std::vector<Note> guards_;
+  std::vector<EvidenceEvent> events_;
+  bool truncated_{};
+  auto operator<=>(const EvidencePath &) const = default;
 };
 inline constexpr int kRaceRule = 10;
 // Opens the history of an object that the analyzed function did not create.
@@ -178,6 +197,9 @@ struct Report
   std::set<std::string> gaps_;
   std::vector<std::string> events_;
   bool skipped_{};
+  std::vector<EvidencePath> paths_{};
+  bool truncated_{};
 };
-Report Analyze(const Program &p_program, int p_entry, bool p_trace = false);
+Report Analyze(const Program &p_program, int p_entry, bool p_trace = false,
+               bool p_evidence = false);
 } // namespace cppcatch

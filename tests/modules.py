@@ -114,6 +114,16 @@ void Store(int *)
         assert [location(n) for n in race["notes"]] == [
             ("operations.cpp", 8), ("operations.cppm", 10), ("app.cpp", 19)], race
 
+    result = subprocess.run(
+        [binary, "-p", directory, "--evidence", "--focus=Drop",
+         *(directory / name for name in commands)], text=True, capture_output=True, timeout=30)
+    assert result.returncode == 1, result.stderr
+    evidence = json.loads(result.stdout)
+    assert [f["rule"] for f in evidence["findings"]] == ["CC001"]
+    assert not evidence["provenance"]["incomplete"]
+    assert "operations.pcm" in {Path(f["path"]).name for f in evidence["provenance"]["files"]}
+    stale = next(f for f in evidence["functions"] if f["name"] == "Stale")
+    assert any(e.get("in") == "Drop" for path in stale["paths"] for e in path["events"]), stale
     missing = analyze(directory, "app.cpp", "operations.cppm", expected=0)
     assert not missing["findings"], missing
     stale = next(f for f in missing["functions"] if f["name"] == "Stale")
