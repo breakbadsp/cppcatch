@@ -75,6 +75,13 @@ std::string Apply(ThreadTrace &p_trace, const ThreadCall &p_call, const ThreadTr
         }
         id = p_call.arguments_[param->second].object_;
       }
+      if (lock < 0)
+      {
+        if (const auto name = p_body.lock_names_.find(lock); name != p_body.lock_names_.end())
+        {
+          p_trace.lock_names_.try_emplace(id, name->second);
+        }
+      }
       if (!id || !access.locks_.insert(id).second)
       {
         return "unresolved lock identity";

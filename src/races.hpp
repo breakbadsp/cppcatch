@@ -14,6 +14,7 @@ struct Worker
   Location launch_;
   int start_{};
   int join_{};
+  Location join_at_{};
 };
 struct Access
 {
@@ -48,6 +49,8 @@ struct ThreadTrace
   std::vector<Worker> workers_{{}};
   std::vector<Access> accesses_;
   std::vector<ThreadCall> calls_;
+  std::map<int, std::string> lock_names_;
+  std::set<int> callees_;
   std::set<int> flags_;
   std::map<int, unsigned> parameters_;
   std::string gap_;

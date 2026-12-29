@@ -47,6 +47,120 @@ operations on stderr. JSON includes findings, notes, parse status and coverage
 per function. Exit 0 means no findings, 1 means findings, 2 means a frontend
 or invocation error. Always inspect coverage, including when the exit code is 0.
 
+## Lifetime and race evidence for a coding agent
+
+Give the agent a source diff and the JSON from `--evidence`. An agent with
+shell access can run the commands itself. CppCatch runs locally and makes no
+LLM calls. Use `--json` for routine diagnostics and `--evidence` when the
+agent needs to see how an object or access reached a particular line.
+
+### Try it on a known crash
+
+From the repository root, compare two functions in the test suite.
+
+```sh
+build/cppcatch --evidence --focus=Transition::r tests/cases.cpp -- -std=c++20
+build/cppcatch --evidence --focus=TransitionOk tests/cases.cpp -- -std=c++20
+```
+
+The first command exits 1 with CC001. Follow object `A1` through the borrow
+into `r`, transfer to `q`, `release_final` at `q.reset()` and a subsequent
+`use` of `r`. The second exits 0. Resetting the moved-from handle leaves
+`q` alive through the read. Both functions contain a raw pointer.
+
+### Use it on a change
+
+1. **Plan.** From your project root, include the factory, queue, consumer,
+   subscriber and cleanup implementations in one invocation. Substitute your
+   own files and qualified function name. The example uses the installed
+   commands (`cmake --install build --prefix "$HOME/.local"` from CppCatch,
+   with `$HOME/.local/bin` on PATH and Python 3.11+ for the comparison).
+
+   ```sh
+   capture_dispatch() {
+     cppcatch -p build --headers --evidence --focus=Dispatch \
+       src/factory.cpp src/queue.cpp src/consumer.cpp src/subscriber.cpp > "$1" ||
+       test "$?" -eq 1
+   }
+   capture_dispatch build/before.json
+   ```
+
+   Exit 1 carries findings. The wrapper accepts it. Stop on any other failure
+   and check stderr. Use a function name for repeat queries because lines move.
+2. **Edit.** Establish who must destroy the object on each return path. For
+   example, if `TryPush` transfers ownership only on success, the caller must
+   clean up on failure. If a distribution list borrows the pointer, removing
+   it may still leave a queued callback holding a dangling pointer. A subscriber
+   that only needs an ID can copy the ID before destruction. Verify the actual
+   contracts before changing cleanup or extending ownership.
+3. **Review.** Save the edit, rebuild affected modules and repeat the same query.
+
+   ```sh
+   capture_dispatch build/after.json &&
+     cppcatch-evidence-diff --pretty build/before.json build/after.json
+   ```
+
+   From a source checkout the equivalent commands are `build/cppcatch` and
+   `python3 tools/evidence_diff.py`. Inspect remaining findings and coverage.
+   Rerun without `--focus` before landing a change that may affect other roots.
+
+A prompt for the agent works for both patch review and crash investigation.
+
+> Trace the failing read or write back to its allocation or shared state.
+> For each branch, list the owner, outstanding borrows and possible last
+> release. Check deferred callbacks, joins and locks. Cite source locations,
+> separate observed events from assumptions, and flag gaps. Propose the
+> smallest fix and a regression test. Rerun the query and explain the delta.
+
+### Select and interpret evidence
+
+`--focus` selects matching functions and visible callers among the supplied
+inputs. Use a qualified name, `Function::local` for the enclosing function,
+or the definition's `file:line[:column]` (absolute or relative to the current
+directory). For crash triage use the containing function, since a line inside
+its body will not match the definition. Overloads can yield multiple matches.
+Check the selected names and locations. Use `--headers` for header roots.
+The exit code covers selected roots. A missing selection exits 2.
+
+Read `cppcatch.evidence.v1` as follows.
+
+- Start with `findings` and their source notes. CC008 identifies conflicting
+  ownership. Always check `parse_error`, function status and reasons,
+  `race_coverage`, and `truncated`. A missing race entry means no recognized
+  launch. A partial trace may still contain a real finding.
+- In each function, follow one path at a time under its `guards`. `A1`
+  identifies storage and `G1` an ownership group **within that path**.
+  `@0:12:3` means line 12, column 3 of `provenance.files[0]`. Events are
+  selected model operations. At release, `alias_slots` lists known named
+  slots for the same allocation without a strong handle. Those slots can outlast
+  their last use. A `drop` can leave other holders, while `release_final`
+  records destruction. A `bind_shared` can include a compiler temporary.
+  `attempt_*` is an attempted release without an established destruction.
+  Use the return events of Boolean helpers to interpret conditional stores.
+  A branch guard refers to the condition at its source location, which may be
+  the negation of the return value.
+- `observations` describe source syntax, even in unsupported or untaken code.
+  For a pointer store, establish responsibility separately for each outcome.
+  For a callback capture, check whether the callback can run after release.
+  Copying a pointer or view preserves its dependency. Unregistering a subscriber
+  alone does not establish that pending work has drained. Keep contract assumptions
+  separate from these facts. Ask for a contract when the implementation cannot
+  establish it and it changes the edit.
+- In race evidence, compare accesses to the same local data label across workers.
+  Worker zero is the parent. Compare parent steps with launch and join intervals
+  and look for a shared lock label. Worker steps do not order concurrent workers.
+  The race model and memory model are independent.
+- Regenerate after edits. Provenance fingerprints the compiler arguments, loaded
+  user buffers and module artifacts. Save editor buffers first. Rebuild after
+  changes to compiler, system headers or configuration. A matching hash cannot
+  validate external contracts or prove that a module was rebuilt correctly.
+
+The comparison returns `changed`, `unchanged` or `incomplete`. Inspect
+`incomplete_reasons` before interpreting a disappearance. An opaque call can
+hide an old defect. The script reads paths listed in the current report to
+check freshness, so use only reports from trusted builds. Exit 0 means the
+comparison ran. Exit 2 indicates invalid input.
+
 ## Scope
 
 The [Phase 1 design](docs/phase-1-design.md) describes CC001 through CC008.
