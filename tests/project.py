@@ -130,7 +130,7 @@ target_compile_options(worker PRIVATE -DWORKER)
     build.mkdir()
     ninja = build / "build.ninja"
     ninja.write_text("""rule CXX
-  command = touch called
+  command = touch called && c++ $DEFINES $INCLUDES $FLAGS -c $in -o $out
 build CMakeFiles/app.dir/client.cpp.o: CXX ../src/client.cpp || stamp
   DEFINES = -DCLIENT
   FLAGS = -std=c++20
@@ -195,7 +195,11 @@ set(src one/src/helper.cpp)
 set(saved ${src})
 set(src two/src/helper.cpp)
 add_library(${PROJECT_NAME} main.c ${saved})
+target_compile_features(Mixed PRIVATE c_std_90 cxx_std_14)
 """)
+    languages = config("--project", "CMakeLists.txt")["files"]
+    assert [[f for f in row["flags"] if f.startswith("-std=")] for row in languages] == [
+        ["-std=c11"], ["-std=c++20"]]
     mixed = report("--project", "CMakeLists.txt", "--json")
     assert {fn["name"] for fn in mixed["functions"]} == {"CPP", "C"}
     assert not mixed["parse_error"]
@@ -208,3 +212,27 @@ build two.o: cc two/src/helper.cpp
 """)
     rows = config("--project", "build.ninja")["files"]
     assert [row["flags"] for row in rows] == [["-DNEW"], ["-DOLD"]]
+    (root / "main.cpp").write_text("""#include <common.hpp>
+#if defined(OLD) || !defined(NEW)
+#error wrong precedence
+#endif
+int Main() { return 0; }
+""")
+    (root / "common.hpp").write_text("")
+    (root / "rules.ninja").write_text("""rule cxx
+  command = c++ $FLAGS ${DEFINES} $cflags $cxxflags -c $in -o $out
+""")
+    (root / "build.ninja").write_text("""include rules.ninja
+DEFINES = -UOLD
+FLAGS = -DOLD
+cflags = -I.
+cxxflags = -DNEW
+build main.o: cxx main.cpp
+""")
+    rows = config("--project", "build.ninja")["files"]
+    assert rows[0]["flags"] == ["-DOLD", "-UOLD", "-I.", "-DNEW"]
+    assert not report("--project", "build.ninja", "--json")["parse_error"]
+    (root / "rules.ninja").write_text("rule cxx\n  command = touch called\n")
+    unresolved = config("--project", "build.ninja", expected=2)
+    assert "Inferred Ninja flag order" in str(unresolved["warnings"])
+    assert not (root / "called").exists()

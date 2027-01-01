@@ -29,8 +29,8 @@ right within each row. Pass a specific file to override that choice.
 | --- | --- |
 | `compile_commands.json`, `build/compile_commands.json` | Per-file working directories and selected parser flags. Prefer this for configured builds. |
 | `compile_flags.txt` | One argument per line. Use the source directory relative to the root as the module name, e.g. `orders/src` or `.`. |
-| `build.ninja`, `build/build.ninja` | Object edges with literal source paths and common flag bindings, including CMake-generated `FLAGS`, `DEFINES` and `INCLUDES`. |
-| `CMakeLists.txt` | Literal targets, source lists, simple variables, include directories, definitions, compile options and C++ standard. |
+| `build.ninja`, `build/build.ninja` | Object edges with literal source paths. Common flag bindings such as `FLAGS`, `DEFINES` and `INCLUDES` follow their order in the rule, including rules from a directly included file. |
+| `CMakeLists.txt` | Literal targets, source lists, simple variables, include directories, definitions, compile options and per-language C and C++ standards. |
 | `GNUmakefile`, `makefile`, `Makefile`, `modules.mk` | Includes, assignments, module source lists, flags, simple wildcards and literal prerequisites. |
 
 ### Make modules
@@ -63,7 +63,7 @@ project inputs. Only selected parser flags are retained, including `-I`,
 after `--`. Use explicit files with `-p` for the original Clang tooling workflow.
 
 Conditionals, generated sources, nested CMake projects, target usage requirements,
-custom recipes, toolchain defaults and Ninja rule commands can affect the real
+custom recipes, toolchain defaults and flags embedded in Ninja commands can affect the real
 build. Discovery cannot detect every omission. Review the selected files and
 flags even when there are no warnings. Detected gaps set `incomplete` in
 `--show-config` or `project.incomplete` in analysis JSON and return exit 2.

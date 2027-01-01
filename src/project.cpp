@@ -484,11 +484,23 @@ std::set<std::string> Reader::Modules(const std::string &p_name)
   return selected;
 }
 
+// Compile features set a minimum. C90, C99 and C++98 precede the two-digit 2000s.
+void RequireStandard(std::string &p_current, const std::string &p_requested)
+{
+  static const Strings order{"90", "98", "99", "11", "14", "17", "20", "23", "26"};
+  if (p_current.empty() ||
+      std::ranges::find(order, p_requested) > std::ranges::find(order, p_current))
+  {
+    p_current = p_requested;
+  }
+}
+
 void Reader::CMake(const Path &p_path)
 {
   vars_["CMAKE_CURRENT_SOURCE_DIR"] = vars_["CMAKE_SOURCE_DIR"] = base_.string();
   vars_["PROJECT_SOURCE_DIR"] = base_.string();
-  std::map<std::string, Strings> sources, flags, cFlags, cxxFlags;
+  std::map<std::string, Strings> sources, flags;
+  Variables cStandards, cxxStandards;
   std::string statement;
   unsigned conditional = 0;
   for (const auto &row : Lines(p_path, 0))
@@ -572,12 +584,12 @@ void Reader::CMake(const Path &p_path)
     {
       for (const auto &lang : {std::string("C"), std::string("CXX")})
       {
-        auto &args = lang == "C" ? cFlags[target] : cxxFlags[target];
+        auto &level = lang == "C" ? cStandards[target] : cxxStandards[target];
         const auto prefix = "CMAKE_" + lang;
         const auto standard = vars_.find(prefix + "_STANDARD");
         if (standard != vars_.end() && !standard->second.empty())
         {
-          args.push_back(std::string(lang == "C" ? "-std=c" : "-std=c++") + standard->second);
+          RequireStandard(level, standard->second);
         }
       }
     }
@@ -638,11 +650,11 @@ void Reader::CMake(const Path &p_path)
         }
         else if (item.starts_with("cxx_std_"))
         {
-          cxxFlags[target].push_back("-std=c++" + item.substr(8));
+          RequireStandard(cxxStandards[target], item.substr(8));
         }
         else if (item.starts_with("c_std_"))
         {
-          cFlags[target].push_back("-std=c" + item.substr(6));
+          RequireStandard(cStandards[target], item.substr(6));
         }
         else
         {
@@ -657,7 +669,11 @@ void Reader::CMake(const Path &p_path)
     {
       const bool c = Path(file).extension() == ".c";
       auto args = Words(vars_[c ? "CMAKE_C_FLAGS" : "CMAKE_CXX_FLAGS"]);
-      Append(args, c ? cFlags[target] : cxxFlags[target]);
+      const auto &level = c ? cStandards[target] : cxxStandards[target];
+      if (!level.empty())
+      {
+        args.push_back(std::string(c ? "-std=c" : "-std=c++") + level);
+      }
       Append(args, flags[""]);
       Append(args, flags[target]);
       inputs_.push_back({base_ / file, base_, target, std::move(args)});
@@ -665,27 +681,95 @@ void Reader::CMake(const Path &p_path)
   }
 }
 
+bool FlagBinding(Ref p_key)
+{
+  const auto name = p_key.lower();
+  return name == "flags" || name == "defines" || name == "includes" || name == "args" ||
+         name == "cflags" || name == "cxxflags" || name == "cppflags";
+}
+
+// Read references in command order. No command text is used as a driver argument.
+Strings NinjaOrder(Ref p_command)
+{
+  Strings order;
+  for (const auto &word : Words(p_command))
+  {
+    auto key = Ref(word);
+    if (!key.consume_front("$"))
+    {
+      continue;
+    }
+    if (key.consume_front("{"))
+    {
+      key.consume_back("}");
+    }
+    if (FlagBinding(key))
+    {
+      order.push_back(key.str());
+    }
+  }
+  return order;
+}
+
+struct Bindings
+{
+  Variables values_;
+  Strings order_;
+  void Set(Ref p_line)
+  {
+    const auto [key, value] = p_line.split('=');
+    const auto name = key.trim().str();
+    if (p_line.contains('=') && FlagBinding(name))
+    {
+      if (!values_.contains(name))
+      {
+        order_.push_back(name);
+      }
+      values_[name] = value.trim().str();
+    }
+  }
+};
 void Reader::Ninja(const Path &p_path)
 {
   std::optional<Input> edge;
-  Variables common, local;
-  bool rule = false;
+  Bindings common, local;
+  std::map<std::string, Strings> orders;
+  std::string rule;
   const auto flush = [&]()
   {
-    if (edge)
+    if (!edge)
     {
-      for (const auto &[key, value] : local)
+      return;
+    }
+    const auto found = orders.find(rule);
+    const bool explicitOrder = found != orders.end() && !found->second.empty();
+    if (!explicitOrder && local.order_.size() > 1)
+    {
+      Warn("Inferred Ninja flag order for " + rule);
+    }
+    for (const auto &key : explicitOrder ? found->second : local.order_)
+    {
+      if (const auto it = local.values_.find(key); it != local.values_.end())
       {
-        const auto name = Ref(key).lower();
-        if (name == "flags" || name == "defines" || name == "includes" || name == "args" ||
-            (name == "cflags" && edge->file_.extension() == ".c") ||
-            (name == "cxxflags" && edge->file_.extension() != ".c"))
-        {
-          Append(edge->args_, Words(Expand(value)));
-        }
+        Append(edge->args_, Words(Expand(it->second)));
       }
-      inputs_.push_back(std::move(*edge));
-      edge.reset();
+    }
+    inputs_.push_back(std::move(*edge));
+    edge.reset();
+  };
+  const auto readRule = [&](Ref line)
+  {
+    if (line.consume_front("rule "))
+    {
+      rule = line.trim().str();
+    }
+    else if (!rule.empty() && line.starts_with("command"))
+    {
+      orders[rule] = NinjaOrder(line.split('=').second);
+      if (line.contains(" -D") || line.contains(" -I") || line.contains(" -std="))
+      {
+        Warn("Ninja rule-local flags require a compilation database");
+      }
     }
   };
   for (const auto &row : Lines(p_path, '$'))
@@ -695,47 +779,58 @@ void Reader::Ninja(const Path &p_path)
     {
       continue;
     }
-    if (row.front() != ' ' && row.front() != '\t')
+    if (row.front() == ' ' || row.front() == '\t')
     {
-      flush();
-      rule = line.starts_with("rule ");
-      if (line.starts_with("subninja "))
+      if (edge)
       {
-        Warn("Skipped Ninja subgraph");
+        local.Set(line);
       }
-      if (!line.consume_front("build "))
+      else
       {
-        const auto [key, value] = line.split('=');
-        if (line.contains('='))
+        readRule(line);
+      }
+      continue;
+    }
+    flush();
+    rule.clear();
+    if (line.consume_front("include "))
+    {
+      for (const auto &entry : Lines(base_ / line.trim().str(), '$'))
+      {
+        if (entry.starts_with("build ") || entry.starts_with("include ") ||
+            entry.starts_with("subninja "))
         {
-          common[key.trim().str()] = value.trim().str();
+          Warn("Skipped included Ninja graph");
         }
-        continue;
+        readRule(Ref(entry).trim());
       }
-      const auto [out, in] = line.split(": ");
-      if (!out.ends_with(".o") && !out.ends_with(".obj"))
-      {
-        continue;
-      }
-      const auto parts = Words(in);
-      if (parts.size() < 2 || !Source(parts[1]) || parts[1].contains('$'))
-      {
-        Warn("Unresolved Ninja input for " + out.str());
-        continue;
-      }
-      local = common;
-      edge = Input{base_ / parts[1], base_, Module(out), {}};
+      rule.clear();
+      continue;
     }
-    else if (rule && line.starts_with("command") &&
-             (line.contains(" -D") || line.contains(" -I") || line.contains(" -std=")))
+    if (line.starts_with("subninja "))
     {
-      Warn("Ninja rule-local flags require a compilation database");
+      Warn("Skipped Ninja subgraph");
     }
-    else if (edge)
+    if (!line.consume_front("build "))
     {
-      const auto [key, value] = line.split('=');
-      local[key.trim().str()] = value.trim().str();
+      readRule(line);
+      common.Set(line);
+      continue;
     }
+    const auto [out, in] = line.split(": ");
+    if (!out.ends_with(".o") && !out.ends_with(".obj"))
+    {
+      continue;
+    }
+    const auto parts = Words(in);
+    if (parts.size() < 2 || !Source(parts[1]) || parts[1].contains('$'))
+    {
+      Warn("Unresolved Ninja input for " + out.str());
+      continue;
+    }
+    local = common;
+    rule = parts.front();
+    edge = Input{base_ / parts[1], base_, Module(out), {}};
   }
   flush();
 }
