@@ -1,6 +1,7 @@
 #include "evidence.hpp"
 #include "ir.hpp"
 #include "library.hpp"
+#include "project.hpp"
 #include "thread_lowering.hpp"
 #include <algorithm>
 #include <clang/AST/ASTConsumer.h>
@@ -11,12 +12,17 @@
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/StmtCXX.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Driver/Driver.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendActions.h>
+#include <clang/Lex/PPCallbacks.h>
+#include <clang/Lex/Preprocessor.h>
 #include <clang/Tooling/CommonOptionsParser.h>
 #include <clang/Tooling/Tooling.h>
 #include <format>
 #include <limits>
+#include <llvm/ADT/SmallString.h>
+#include <llvm/Option/ArgList.h>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
 #include <optional>
@@ -39,11 +45,36 @@ cl::opt<std::string> focus("focus", cl::value_desc("selector"),
                            cl::desc("With --evidence, select a function, Function::local or "
                                     "definition file:line and visible callers"),
                            cl::cat(category));
+cl::opt<std::string>
+    projectPath("project", cl::value_desc("path"),
+                cl::desc("Discover project sources and flags without running a build"),
+                cl::cat(category));
+cl::opt<std::string> makefile("makefile", cl::value_desc("file"),
+                              cl::desc("Read a Makefile or modules.mk directly"),
+                              cl::cat(category));
+cl::opt<std::string> moduleName("module", cl::value_desc("name"),
+                                cl::desc("Select a module or target in project mode"),
+                                cl::cat(category));
+cl::opt<bool> showConfig("show-config",
+                         cl::desc("Print discovered files, flags and gaps as JSON, then exit"),
+                         cl::cat(category));
 cl::extrahelp examples(R"(
-Analyze saved sources together. Use -p for the directory containing compile_commands.json
-or pass compiler flags after --. Build imported modules first.
+Discover compile_commands.json, compile_flags.txt, Ninja, CMake or Make metadata.
+  cppcatch --project . --show-config
+  cppcatch --makefile modules.mk --module Orders --json
+  cppcatch --project . --evidence --focus=Dispatch
+Project discovery reads a static subset. Check project warnings for unresolved inputs.
+
+CppCatch parses saved sources without building or running the target. Supply
+include paths and defines after -- or use -p for the directory containing
+compile_commands.json. Imported modules require existing module files.
+  cppcatch app.cpp -- -std=c++20 -Iinclude -DFEATURE=1
   cppcatch --json app.cpp -- -std=c++20
   cppcatch -p build --headers --evidence --focus=Dispatch app.cpp factory.cpp > before.json
+
+Missing headers are skipped. If the remaining source parses, findings are
+provisional. The run exits 2 and JSON lists missing_headers. Supply -I paths
+or add --extra-arg=-I/path/to/include with -p for a complete parse.
 
 For a coding agent, include the source or patch with the evidence. Follow each
 guarded path separately. Check aliases at release, pending callbacks and worker
@@ -58,7 +89,7 @@ Inspect incomplete_reasons before treating a missing finding as resolved.
 Exit codes for cppcatch
   0  No findings in the selected roots. Check coverage and truncation.
   1  Findings present. The report is still usable.
-  2  Invocation or parse error, or no match for --focus.
+  2  Missing headers, invocation or parse error, or no match for --focus.
 )");
 cl::opt<bool> trace("trace", cl::desc("Print path events to stderr"), cl::cat(category));
 cl::opt<bool> dump("dump-ir", cl::desc("Print lowered instructions to stderr"), cl::cat(category));
@@ -216,6 +247,8 @@ struct Loop
 struct Linker
 {
   Evidence evidence_;
+  const Project *project_{};
+  std::set<std::pair<std::string, std::string>> missing_headers_;
   Program program_;
   ThreadTraces threads_;
   std::map<std::string, int> functions_, globals_, fields_;
@@ -3935,7 +3968,7 @@ struct Results
   int skipped_{}, partial_{}, count_{};
   void Record(const Function &p_fn, const Report &p_report, Evidence &p_evidence, int p_id);
   void Merge();
-  void Print(int p_status, Evidence &p_evidence);
+  void Print(bool p_incomplete, Linker &p_linker);
 };
 std::string Format(const Location &p_at)
 {
@@ -4003,7 +4036,7 @@ void Results::Merge()
     }
   }
 }
-void Results::Print(int p_status, Evidence &p_evidence)
+void Results::Print(bool p_incomplete, Linker &p_linker)
 {
   llvm::json::Array findings;
   for (const auto &bug : findings_)
@@ -4029,13 +4062,26 @@ void Results::Print(int p_status, Evidence &p_evidence)
   }
   if (json)
   {
-    llvm::json::Object report{{"parse_error", p_status != 0},
+    llvm::json::Object report{{"parse_error", p_incomplete},
                               {"functions", std::move(coverage_)},
                               {"race_coverage", std::move(races_)},
                               {"findings", std::move(findings)}};
+    if (p_linker.project_)
+    {
+      report["project"] = p_linker.project_->Describe(false);
+    }
+    if (!p_linker.missing_headers_.empty())
+    {
+      llvm::json::Array missing;
+      for (const auto &[source, header] : p_linker.missing_headers_)
+      {
+        missing.push_back(llvm::json::Object{{"source", source}, {"header", header}});
+      }
+      report["missing_headers"] = std::move(missing);
+    }
     if (evidence)
     {
-      p_evidence.Finish(report, focus, headers);
+      p_linker.evidence_.Finish(report, focus, headers);
     }
     llvm::outs() << llvm::json::Value(std::move(report)) << "\n";
   }
@@ -4062,6 +4108,27 @@ public:
 private:
   Linker *linker_;
 };
+class MissingIncludes final : public PPCallbacks
+{
+public:
+  MissingIncludes(Linker &p_linker, llvm::StringRef p_source)
+      : linker_(&p_linker), source_(p_source.str())
+  {
+  }
+  bool FileNotFound(llvm::StringRef p_name) override
+  {
+    if (linker_->missing_headers_.emplace(source_, p_name.str()).second)
+    {
+      llvm::errs() << source_ << ": skipping missing header '" << p_name
+                   << "'. Results are provisional. Check -I paths or -p.\n";
+    }
+    return true;
+  }
+
+private:
+  Linker *linker_;
+  std::string source_;
+};
 class Action final : public ASTFrontendAction
 {
 public:
@@ -4083,8 +4150,14 @@ public:
       linker_->evidence_.Inputs(getCompilerInstance());
     }
   }
-  std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override
+  std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &p_compiler,
+                                                 llvm::StringRef p_source) override
   {
+    // Keep .. components because the preceding directory may be a symlink.
+    llvm::SmallString<256> source(p_source);
+    p_compiler.getFileManager().makeAbsolutePath(source);
+    p_compiler.getPreprocessor().addPPCallbacks(
+        std::make_unique<MissingIncludes>(*linker_, source));
     return std::make_unique<Consumer>(*linker_);
   }
 
@@ -4102,6 +4175,11 @@ public:
 };
 void Check(Linker &p_linker, Results &p_results)
 {
+  // A missing macro or declaration in a callee can change callers in any input.
+  const bool missing = !p_linker.missing_headers_.empty();
+  const bool gaps = p_linker.project_ && p_linker.project_->Incomplete();
+  const char *reason =
+      missing ? "missing headers in analysis inputs" : "incomplete project configuration";
   const auto selected =
       focus.empty() ? std::set<int>{}
                     : p_linker.evidence_.Select(p_linker.program_, p_linker.threads_, focus);
@@ -4120,7 +4198,12 @@ void Check(Linker &p_linker, Results &p_results)
                                     op.text_, op.out_, op.a_, op.b_, op.number_);
       }
     }
-    p_results.Record(fn, Analyze(p_linker.program_, id, trace, evidence), p_linker.evidence_, id);
+    auto report = Analyze(p_linker.program_, id, trace, evidence);
+    if (missing || gaps)
+    {
+      report.gaps_.insert(reason);
+    }
+    p_results.Record(fn, report, p_linker.evidence_, id);
     const auto thread = p_linker.threads_.find(id);
     if (thread == p_linker.threads_.end() || !thread->second.candidate_)
     {
@@ -4129,38 +4212,164 @@ void Check(Linker &p_linker, Results &p_results)
     auto &t = thread->second;
     auto races = CheckRaces(t, p_linker.threads_, p_linker.ambiguous_);
     p_results.findings_.insert(races.begin(), races.end());
+    const std::string gap = (missing || gaps) && t.gap_.empty() ? reason : t.gap_;
     p_results.races_.push_back(
         llvm::json::Object{{"name", fn.name_},
                            {"at", Format(fn.at_)},
                            {"workers", static_cast<int>(t.workers_.size() - 1)},
-                           {"status", t.gap_.empty() ? "checked" : "unsupported"},
-                           {"reason", t.gap_}});
+                           {"status", gap.empty() ? "checked" : "unsupported"},
+                           {"reason", gap}});
     if (evidence)
     {
       p_linker.evidence_.Threads(*p_results.races_.back().getAsObject(), t);
     }
-    if (!json && !t.gap_.empty())
+    if (!json && !gap.empty())
     {
-      llvm::errs() << Format(fn.at_) << " " << fn.name_ << " race analysis unsupported (" << t.gap_
+      llvm::errs() << Format(fn.at_) << " " << fn.name_ << " race analysis unsupported (" << gap
                    << ")\n";
     }
   }
 }
+// Even a syntax-only driver invocation can write compilation database fragments
+// and serialized diagnostics. Use Clang's option boundaries to preserve flag values.
+void StripSideOutputs(std::vector<const char *> &p_args, size_t p_start)
+{
+  unsigned index{}, count{};
+  const auto args = llvm::ArrayRef(p_args).drop_front(p_start);
+  const auto parsed = getDriverOptTable().ParseArgs(args, index, count,
+                                                    llvm::opt::Visibility(options::ClangOption));
+  for (const auto *arg : parsed)
+  {
+    const auto id = arg->getOption().getID();
+    const size_t pos = p_start + arg->getIndex();
+    if (id == options::OPT_MJ || id == options::OPT_gen_cdb_fragment_path ||
+        id == options::OPT__serialize_diags)
+    {
+      if (id != options::OPT_MJ || llvm::StringRef(p_args[pos]) == "-MJ")
+      {
+        p_args[pos + 1] = nullptr;
+      }
+      p_args[pos] = nullptr;
+    }
+  }
+  std::erase(p_args, nullptr);
+}
+tooling::CommandLineArguments ParseArguments(const tooling::CommandLineArguments &p_args,
+                                             llvm::StringRef)
+{
+  std::vector<const char *> args;
+  for (const auto &arg : p_args)
+  {
+    args.push_back(arg.c_str());
+  }
+  StripSideOutputs(args, 1);
+  return {args.begin(), args.end()};
+}
+// With zero positional inputs CommonOptionsParser leaves its adjuster empty.
+ProjectOptions ProjectArguments(int p_count, const char **p_values)
+{
+  ProjectOptions result{projectPath, makefile, moduleName, {}, {}};
+  for (int i = 1; i < p_count; ++i)
+  {
+    llvm::StringRef arg = p_values[i];
+    if (arg == "--")
+    {
+      result.after_.insert(result.after_.end(), p_values + i + 1, p_values + p_count);
+      break;
+    }
+    arg.consume_front("-");
+    arg.consume_front("-");
+    const auto [name, value] = arg.split('=');
+    if (name == "extra-arg" || name == "extra-arg-before")
+    {
+      auto &dest = name == "extra-arg" ? result.after_ : result.before_;
+      if (arg.contains('='))
+      {
+        dest.push_back(value.str());
+      }
+      else if (i + 1 < p_count)
+      {
+        dest.push_back(p_values[++i]);
+      }
+    }
+  }
+  return result;
+}
 } // namespace
 int Run(int p_count, const char **p_values)
 {
-  auto options = tooling::CommonOptionsParser::create(p_count, p_values, category);
+  // The fixed database runs the driver on flags after -- before ClangTool exists.
+  const int originalCount = p_count;
+  std::vector<const char *> args(p_values, p_values + p_count);
+  const auto separator = std::ranges::find(args, llvm::StringRef("--"));
+  if (separator != args.end())
+  {
+    StripSideOutputs(args, separator - args.begin() + 1);
+    p_count = static_cast<int>(args.size());
+  }
+  args.push_back(nullptr);
+  auto options =
+      tooling::CommonOptionsParser::create(p_count, args.data(), category, cl::ZeroOrMore);
   if (!options)
   {
     llvm::errs() << llvm::toString(options.takeError());
     return 2;
   }
-  tooling::ClangTool tool(options->getCompilations(), options->getSourcePathList());
+  Project project;
+  const bool discover = projectPath.getNumOccurrences() || makefile.getNumOccurrences();
+  auto paths = options->getSourcePathList();
+  if (discover)
+  {
+    if (cl::getRegisteredOptions().lookup("p")->getNumOccurrences())
+    {
+      llvm::errs() << "Use --project <database-directory> without -p.\n";
+      return 2;
+    }
+    if (!paths.empty() || (projectPath.getNumOccurrences() && projectPath.empty()) ||
+        (makefile.getNumOccurrences() && makefile.empty()) ||
+        (moduleName.getNumOccurrences() && moduleName.empty()))
+    {
+      llvm::errs() << "Supply a project or makefile and omit explicit source files.\n";
+      return 2;
+    }
+    const bool found = project.Discover(ProjectArguments(originalCount, p_values));
+    if (showConfig)
+    {
+      llvm::outs() << llvm::json::Value(project.Describe(true)) << "\n";
+      return found && !project.Incomplete() ? 0 : 2;
+    }
+    if (!found)
+    {
+      return 2;
+    }
+    paths = project.getAllFiles();
+  }
+  else if (paths.empty() || showConfig || moduleName.getNumOccurrences())
+  {
+    llvm::errs() << "Supply source files or use --project or --makefile for project options.\n";
+    return 2;
+  }
+  tooling::ClangTool tool(discover ? static_cast<tooling::CompilationDatabase &>(project)
+                                   : options->getCompilations(),
+                          paths);
+  // Remove -MJ and its operand together before Clang's dependency flag filter.
+  tool.clearArgumentsAdjusters();
+  tool.appendArgumentsAdjuster(ParseArguments);
+  tool.appendArgumentsAdjuster(tooling::getClangStripOutputAdjuster());
+  tool.appendArgumentsAdjuster(tooling::getClangSyntaxOnlyAdjuster());
+  tool.appendArgumentsAdjuster(tooling::getClangStripDependencyFileAdjuster());
+  tool.appendArgumentsAdjuster(tooling::getStripPluginsAdjuster());
+  tool.appendArgumentsAdjuster(tooling::getInsertArgumentAdjuster(
+      "-fno-implicit-modules", tooling::ArgumentInsertPosition::END));
   tool.appendArgumentsAdjuster(
       tooling::getInsertArgumentAdjuster("-w", tooling::ArgumentInsertPosition::END));
   tool.appendArgumentsAdjuster(tooling::getInsertArgumentAdjuster(
       "-resource-dir=" CPPCATCH_RESOURCE_DIR, tooling::ArgumentInsertPosition::BEGIN));
   Factory factory;
+  if (discover)
+  {
+    factory.linker_.project_ = &project;
+  }
   if (focus.getNumOccurrences() && focus.empty())
   {
     llvm::errs() << "--focus requires a nonempty selector\n";
@@ -4181,13 +4390,13 @@ int Run(int p_count, const char **p_values)
           return p_args;
         });
   }
-  const int status = tool.run(&factory);
+  const bool incomplete = tool.run(&factory) != 0 || !factory.linker_.missing_headers_.empty();
   factory.linker_.Separate();
   factory.linker_.evidence_.IndexFiles();
   Results results;
   Check(factory.linker_, results);
   results.Merge();
-  results.Print(status, factory.linker_.evidence_);
+  results.Print(incomplete, factory.linker_);
   const bool missing = !focus.empty() && !results.count_;
   if (missing)
   {
@@ -4195,7 +4404,7 @@ int Run(int p_count, const char **p_values)
                  << ". Check the qualified name or definition location, include the defining "
                     "source and use --headers for header definitions.\n";
   }
-  if (status || missing)
+  if (incomplete || missing || project.Incomplete())
   {
     return 2;
   }

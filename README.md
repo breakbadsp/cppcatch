@@ -6,9 +6,97 @@ CppCatch is an experimental static memory and data race analyzer for C++. It use
 parsing and type resolution. Its own control flow, memory model and path explorer
 track an allocation across raw aliases, unique moves and shared ownership.
 A separate pass checks overlapping accesses in recognized thread launches.
-Neither pass needs to run the analyzed program.
+CppCatch reads saved source files. It does not build, link or run the target.
 
-## Build and run
+## Discover a project without building it
+
+Start with `--show-config` to see the selected metadata, module names, source
+paths, working directories, parser flags and warnings. Omit it to analyze those
+sources together. No Make, CMake, Ninja, compiler or project command is launched.
+
+```sh
+cppcatch --project . --show-config
+cppcatch --project . --json
+cppcatch --makefile modules.mk --module Orders --evidence --focus=Dispatch
+cppcatch --project . --makefile config/modules.mk -- -Iinclude -DFEATURE=1
+cppcatch --project build/build.ninja --show-config
+```
+
+`--project DIR` picks the first available entry in this table, from left to
+right within each row. Pass a specific file to override that choice.
+
+| Metadata | What CppCatch reads |
+| --- | --- |
+| `compile_commands.json`, `build/compile_commands.json` | Per-file working directories and selected parser flags. Prefer this for configured builds. |
+| `compile_flags.txt` | One argument per line. Use the source directory relative to the root as the module name, e.g. `orders/src` or `.`. |
+| `build.ninja`, `build/build.ninja` | Object edges with literal source paths. Common flag bindings such as `FLAGS`, `DEFINES` and `INCLUDES` follow their order in the rule, including rules from a directly included file. |
+| `CMakeLists.txt` | Literal targets, source lists, simple variables, include directories, definitions, compile options and per-language C and C++ standards. |
+| `GNUmakefile`, `makefile`, `Makefile`, `modules.mk` | Includes, assignments, module source lists, flags, simple wildcards and literal prerequisites. |
+
+### Make modules
+
+Use the top-level Makefile when it supplies variables to included files. With
+`--makefile FILE` alone, paths are relative to that file's directory. Combine
+it with `--project DIR` to specify another Make working directory.
+
+```make
+CPPFLAGS += -Iinclude
+CXXFLAGS := -std=c++20
+Orders_SRCS := src/order.cpp src/dispatch.cpp
+Orders_CPPFLAGS += -DENABLE_ORDERS
+Orders_DEPS := Queue
+Queue_SOURCES := $(wildcard queue/*.cpp)
+```
+
+Here `--module Orders` includes Queue and keeps `-DENABLE_ORDERS` local to
+Orders. Dependencies use the explicit `NAME_DEPS` convention. Plain `SOURCES`
+or `SRCS` use `MODULE` or the project directory name. Path variables ending in
+`_ROOT`, `_DIR` or `_HOME` can come from the environment. When Make sources
+cannot be resolved, a directory scan is reported as incomplete.
+
+### Reading the results
+
+Discovery is a static approximation. It never evaluates shell expressions,
+executes recipes, configures targets or generates missing headers. Use trusted
+project inputs. Only selected parser flags are retained, including `-I`,
+`-isystem`, `-D`, `-U` and `-std=`. You can supply additional parser flags
+after `--`. Use explicit files with `-p` for the original Clang tooling workflow.
+
+Conditionals, generated sources, nested CMake projects, target usage requirements,
+custom recipes, toolchain defaults and flags embedded in Ninja commands can affect the real
+build. Discovery cannot detect every omission. Review the selected files and
+flags even when there are no warnings. Detected gaps set `incomplete` in
+`--show-config` or `project.incomplete` in analysis JSON and return exit 2.
+The evidence comparison treats these reports as incomplete. A missing module
+or empty source selection also exits 2.
+
+## Analyze explicit source files
+
+With CppCatch installed, pass the source files and any include directories or
+preprocessor definitions they need. All arguments after `--` configure Clang's
+parser. A trailing `--` alone uses default flags and skips compilation database
+lookup. If you have a `compile_commands.json`, `-p` reads the flags from its
+directory without running the listed build commands.
+
+```sh
+cppcatch src/app.cpp --
+cppcatch --json src/app.cpp src/factory.cpp -- -std=c++20 -Iinclude -DFEATURE=1
+cppcatch -p build --extra-arg=-I/path/to/generated --json src/app.cpp
+```
+
+Clang needs declarations and macros to resolve types, overloads and ownership.
+When an included header is missing, CppCatch names it on stderr and continues
+parsing. If the remaining source parses, you still get findings. A missing
+type or another syntax error can prevent analysis of that source file. Other
+input files are still checked.
+
+Treat the whole run as provisional because a missing header can change code in
+a callee. Exit code 2 and JSON `parse_error: true` signal incomplete input.
+`missing_headers` lists each affected source and header. Supply the missing
+include directories with `-I` and rerun before trusting a clean result.
+`--headers` selects additional definitions to analyze. It does not set search paths.
+
+## Build CppCatch from source
 
 The tested configuration uses Clang and LLVM 23 with development headers,
 libclang-cpp, a C++23 standard library, CMake 3.25+, Ninja and Python 3.11+ for tests.
@@ -20,18 +108,15 @@ ctest --test-dir build --output-on-failure
 build/cppcatch tests/cases.cpp -- -std=c++20
 ```
 
-The final command analyzes deliberately buggy fixtures and exits 1. For a project
-with a compilation database, pass the build directory and the source files.
+The final command analyzes deliberately buggy fixtures and exits 1.
 
-```sh
-build/cppcatch -p build --json src/engine.cpp
-```
+## Project analysis
 
 Name several source files in one command to follow calls, globals and fields
 between them. Supply the definitions to resolve calls. Missing or ambiguous
 definitions can prevent a verdict.
 
-For named C++20 modules, build the project first with a matching Clang version.
+Named C++20 modules need existing module files from a matching Clang version.
 Use a compilation database with the module file paths for each importing unit.
 Include the interface, implementation and client together, in any order.
 
@@ -44,7 +129,7 @@ CppCatch does not build module files. Missing imports are parse errors.
 Use trusted build inputs. Run with `--headers` to include project header
 definitions, `--dump-ir` to see branch targets and `--trace` to follow executed
 operations on stderr. JSON includes findings, notes, parse status and coverage
-per function. Exit 0 means no findings, 1 means findings, 2 means a frontend
+per function. Exit 0 means no findings, 1 means findings, 2 means an incomplete project, frontend error
 or invocation error. Always inspect coverage, including when the exit code is 0.
 
 ## Lifetime and race evidence for a coding agent
