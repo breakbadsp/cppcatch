@@ -585,6 +585,12 @@ void Evidence::Finish(Object &p_report, const std::string &p_focus, bool p_heade
   p_report["schema"] = "cppcatch.evidence.v1";
   p_report["focus"] = p_focus;
   Array limits;
+  if (const auto *project = p_report.getObject("project");
+      project && project->getBoolean("incomplete").value_or(true))
+  {
+    incomplete_ = true;
+    limits.push_back("Incomplete project configuration");
+  }
   if (p_report.getArray("missing_headers"))
   {
     incomplete_ = true;
