@@ -127,6 +127,19 @@ int Read() {
     parsed = json.loads(failed.stdout)
     assert parsed["parse_error"] and [f["name"] for f in parsed["functions"]] == ["Caller"]
 
+    # Relative inputs in different build directories can share a basename.
+    db = []
+    for name in ("First", "Second"):
+        folder = directory / name
+        folder.mkdir()
+        (folder / "unit.cpp").write_text(f'#include "config_missing.hpp"\nint {name}() {{ return 1; }}\n')
+        db.append({"file": "unit.cpp", "directory": str(folder), "arguments": ["c++", "-c", "unit.cpp"]})
+    (directory / "compile_commands.json").write_text(json.dumps(db))
+    units = [Path(entry["directory"]) / entry["file"] for entry in db]
+    result = run("--json", "-p", directory, *units, expected=2)
+    assert json.loads(result.stdout)["missing_headers"] == [
+        {"source": str(unit), "header": "config_missing.hpp"} for unit in units]
+
 
 def check_vector_reference(directory):
     # The use is in the shared helper. The acquisition note must identify

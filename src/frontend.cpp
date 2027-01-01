@@ -4127,8 +4127,9 @@ public:
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &p_compiler,
                                                  llvm::StringRef p_source) override
   {
+    const auto source = Evidence::Absolute(p_compiler.getSourceManager(), p_source);
     p_compiler.getPreprocessor().addPPCallbacks(
-        std::make_unique<MissingIncludes>(*linker_, p_source));
+        std::make_unique<MissingIncludes>(*linker_, source));
     return std::make_unique<Consumer>(*linker_);
   }
 
