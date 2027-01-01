@@ -610,14 +610,14 @@ void Reader::CMake(const Path &p_path)
     }
     const bool scoped = create || op.starts_with("target_");
     Strings paths;
-    const bool system = includes && std::ranges::find(words, "SYSTEM") != words.end();
-    const bool prepend = includes && std::ranges::find(words, "BEFORE") != words.end();
+    bool modifiers = includes, system = false, prepend = false;
     bool interface = false;
     for (size_t i = scoped ? 1 : 0; i < words.size(); ++i)
     {
       auto token = Ref(words[i]);
       if (token == "INTERFACE" || token == "PUBLIC" || token == "PRIVATE")
       {
+        modifiers = false;
         interface = token == "INTERFACE";
         continue;
       }
@@ -653,17 +653,35 @@ void Reader::CMake(const Path &p_path)
         }
         else if (includes)
         {
-          if (item != "SYSTEM" && item != "BEFORE" && item != "AFTER")
+          // Modifier position is determined after expanding CMake variables.
+          if (modifiers && item == "SYSTEM")
           {
-            if (system)
-            {
-              paths.push_back("-isystem");
-              paths.push_back(item);
-            }
-            else
-            {
-              paths.push_back("-I" + item);
-            }
+            system = true;
+            continue;
+          }
+          if (modifiers && (item == "BEFORE" || item == "AFTER"))
+          {
+            prepend = item == "BEFORE";
+            continue;
+          }
+          modifiers = false;
+          if (scoped && (item == "INTERFACE" || item == "PUBLIC" || item == "PRIVATE"))
+          {
+            interface = item == "INTERFACE";
+            continue;
+          }
+          if (interface)
+          {
+            continue;
+          }
+          if (system)
+          {
+            paths.push_back("-isystem");
+            paths.push_back(item);
+          }
+          else
+          {
+            paths.push_back("-I" + item);
           }
         }
         else if (op == "add_compile_options")

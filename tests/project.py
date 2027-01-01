@@ -271,6 +271,11 @@ target_include_directories(a SYSTEM BEFORE PRIVATE system)
     assert rows[0]["flags"] == ["-isystem", "system", "-Inew", "-Iold"], rows
     assert rows[1]["flags"] == ["-DLATER"]
     assert not report(*opts, "--json")["parse_error"]
+    cmake = root / "CMakeLists.txt"
+    variable_order = cmake.read_text().replace("BEFORE", "${order}").replace("SYSTEM", "${kind}")
+    cmake.write_text("set(order BEFORE)\nset(kind SYSTEM)\n" + variable_order)
+    assert config(*opts)["files"] == rows
+    assert not report(*opts, "--json")["parse_error"]
     (root / "rules.ninja").write_text("""FLAGS = -DLATER
 rule bound
   command = c++ $FLAGS -c $in -o $out
