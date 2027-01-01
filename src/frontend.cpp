@@ -20,6 +20,7 @@
 #include <clang/Tooling/Tooling.h>
 #include <format>
 #include <limits>
+#include <llvm/ADT/SmallString.h>
 #include <llvm/Option/ArgList.h>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
@@ -4127,7 +4128,9 @@ public:
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &p_compiler,
                                                  llvm::StringRef p_source) override
   {
-    const auto source = Evidence::Absolute(p_compiler.getSourceManager(), p_source);
+    // Keep .. components because the preceding directory may be a symlink.
+    llvm::SmallString<256> source(p_source);
+    p_compiler.getFileManager().makeAbsolutePath(source);
     p_compiler.getPreprocessor().addPPCallbacks(
         std::make_unique<MissingIncludes>(*linker_, source));
     return std::make_unique<Consumer>(*linker_);

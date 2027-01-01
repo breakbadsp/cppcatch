@@ -140,6 +140,18 @@ int Read() {
     assert json.loads(result.stdout)["missing_headers"] == [
         {"source": str(unit), "header": "config_missing.hpp"} for unit in units]
 
+    if sys.platform != "win32":
+        linked = []
+        for unit in units:
+            sub = unit.parent / "sub"
+            sub.mkdir()
+            link = directory / (unit.parent.name + "-link")
+            link.symlink_to(sub, target_is_directory=True)
+            linked.append(link / ".." / unit.name)
+        result = run("--json", *linked, "--", "-std=c++20", expected=2)
+        sources = [Path(row["source"]) for row in json.loads(result.stdout)["missing_headers"]]
+        assert [path.resolve(strict=True) for path in sources] == units, sources
+
 
 def check_vector_reference(directory):
     # The use is in the shared helper. The acquisition note must identify
