@@ -236,3 +236,51 @@ build main.o: cxx main.cpp
     unresolved = config("--project", "build.ninja", expected=2)
     assert "Inferred Ninja flag order" in str(unresolved["warnings"])
     assert not (root / "called").exists()
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder).resolve()
+    for directory in ("old", "new", "system"):
+        (root / directory).mkdir()
+        (root / directory / "config.hpp").write_text(
+            "#define CORRECT_HEADER 1\n" if directory == "new" else "#error wrong include order\n")
+    (root / "a.cpp").write_text("""#include <config.hpp>
+#if !defined(CORRECT_HEADER) || defined(LATER)
+#error wrong settings for a
+#endif
+int A() { return 1; }
+""")
+    (root / "b.cpp").write_text("""#ifndef LATER
+#error missing option
+#endif
+int B() { return 2; }
+""")
+    (root / "Makefile").write_text("""COP_ROOT ?= vendor
+CPPFLAGS = -I$(COP_ROOT)/new
+SRCS = a.cpp
+""")
+    assert config(*opts)["files"][0]["flags"] == ["-I" + str(root / "new")]
+    assert not report(*opts, "--json")["parse_error"]
+    (root / "CMakeLists.txt").write_text("""add_library(a a.cpp)
+add_compile_options(-DLATER)
+add_library(b b.cpp)
+target_include_directories(a PRIVATE old)
+target_include_directories(a BEFORE PRIVATE new)
+target_include_directories(a SYSTEM BEFORE PRIVATE system)
+""")
+    rows = config(*opts)["files"]
+    assert rows[0]["flags"] == ["-isystem", "system", "-Inew", "-Iold"], rows
+    assert rows[1]["flags"] == ["-DLATER"]
+    assert not report(*opts, "--json")["parse_error"]
+    (root / "rules.ninja").write_text("""FLAGS = -DLATER
+rule bound
+  command = c++ $FLAGS -c $in -o $out
+rule plain
+  command = c++ -c $in -o $out
+""")
+    (root / "build.ninja").write_text("include rules.ninja\nbuild b.o: bound b.cpp\n")
+    assert config(*opts)["files"][0]["flags"] == ["-DLATER"]
+    assert not report(*opts, "--json")["parse_error"]
+    (root / "build.ninja").write_text("FLAGS = -DOLD\ninclude rules.ninja\nbuild a.o: plain a.cpp\n")
+    assert config(*opts, expected=2)["files"][0]["flags"] == []
+    (root / "build.ninja").write_text("FLAGS = -DOLD\nbuild a.o: unknown a.cpp\n")
+    assert config(*opts, expected=2)["incomplete"]

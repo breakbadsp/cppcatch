@@ -207,6 +207,17 @@ std::string Reader::Wildcard(Ref p_pattern)
   }
   return result;
 }
+const char *EnvironmentPath(const std::string &p_name)
+{
+  if (p_name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") !=
+          std::string::npos ||
+      !(p_name.ends_with("_ROOT") || p_name.ends_with("_DIR") || p_name.ends_with("_HOME")))
+  {
+    return nullptr;
+  }
+  return std::getenv(p_name.c_str());
+}
+
 std::string Reader::Expand(Ref p_text, unsigned p_depth)
 {
   std::string out;
@@ -243,13 +254,9 @@ std::string Reader::Expand(Ref p_text, unsigned p_depth)
     {
       out += Expand(var->second, p_depth + 1);
     }
-    else if (key.find_first_not_of(
-                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
-                 std::string::npos &&
-             (key.ends_with("_ROOT") || key.ends_with("_DIR") || key.ends_with("_HOME")) &&
-             std::getenv(key.c_str()))
+    else if (const auto *path = EnvironmentPath(key))
     {
-      out += std::getenv(key.c_str());
+      out += path;
     }
     else
     {
@@ -323,7 +330,7 @@ void Reader::MakeFile(const Path &p_file, unsigned p_depth)
         continue;
       }
       const auto name = left.str();
-      if (op == '?' && vars_.contains(name))
+      if (op == '?' && (vars_.contains(name) || EnvironmentPath(name)))
       {
         continue;
       }
@@ -499,7 +506,8 @@ void Reader::CMake(const Path &p_path)
 {
   vars_["CMAKE_CURRENT_SOURCE_DIR"] = vars_["CMAKE_SOURCE_DIR"] = base_.string();
   vars_["PROJECT_SOURCE_DIR"] = base_.string();
-  std::map<std::string, Strings> sources, flags;
+  std::map<std::string, Strings> sources, flags, includePaths;
+  Strings directoryOptions, directoryIncludes;
   Variables cStandards, cxxStandards;
   std::string statement;
   unsigned conditional = 0;
@@ -582,6 +590,9 @@ void Reader::CMake(const Path &p_path)
     }
     if (op == "add_library" || op == "add_executable")
     {
+      // Directory compile options initialize targets only at creation time.
+      flags[target] = directoryOptions;
+      includePaths[target] = directoryIncludes;
       for (const auto &lang : {std::string("C"), std::string("CXX")})
       {
         auto &level = lang == "C" ? cStandards[target] : cxxStandards[target];
@@ -598,6 +609,9 @@ void Reader::CMake(const Path &p_path)
       continue;
     }
     const bool scoped = create || op.starts_with("target_");
+    Strings paths;
+    const bool system = includes && std::ranges::find(words, "SYSTEM") != words.end();
+    const bool prepend = includes && std::ranges::find(words, "BEFORE") != words.end();
     bool interface = false;
     for (size_t i = scoped ? 1 : 0; i < words.size(); ++i)
     {
@@ -641,8 +655,20 @@ void Reader::CMake(const Path &p_path)
         {
           if (item != "SYSTEM" && item != "BEFORE" && item != "AFTER")
           {
-            args.push_back("-I" + item);
+            if (system)
+            {
+              paths.push_back("-isystem");
+              paths.push_back(item);
+            }
+            else
+            {
+              paths.push_back("-I" + item);
+            }
           }
+        }
+        else if (op == "add_compile_options")
+        {
+          directoryOptions.push_back(item);
         }
         else if (definitions)
         {
@@ -662,6 +688,23 @@ void Reader::CMake(const Path &p_path)
         }
       }
     }
+    if (includes)
+    {
+      const auto insert = [&](Strings &p_dest)
+      { p_dest.insert(prepend ? p_dest.begin() : p_dest.end(), paths.begin(), paths.end()); };
+      if (scoped)
+      {
+        insert(includePaths[target]);
+      }
+      else
+      {
+        insert(directoryIncludes);
+        for (auto &[name, existing] : includePaths)
+        {
+          insert(existing);
+        }
+      }
+    }
   }
   for (const auto &[target, files] : sources)
   {
@@ -674,6 +717,7 @@ void Reader::CMake(const Path &p_path)
       {
         args.push_back(std::string(c ? "-std=c" : "-std=c++") + level);
       }
+      Append(args, includePaths[target]);
       Append(args, flags[""]);
       Append(args, flags[target]);
       inputs_.push_back({base_ / file, base_, target, std::move(args)});
@@ -742,12 +786,17 @@ void Reader::Ninja(const Path &p_path)
       return;
     }
     const auto found = orders.find(rule);
-    const bool explicitOrder = found != orders.end() && !found->second.empty();
-    if (!explicitOrder && local.order_.size() > 1)
+    const bool known = found != orders.end();
+    if (!known)
     {
-      Warn("Inferred Ninja flag order for " + rule);
+      Warn("Inferred Ninja flag order for unknown rule " + rule);
     }
-    for (const auto &key : explicitOrder ? found->second : local.order_)
+    else if (found->second.empty() && !local.order_.empty())
+    {
+      Warn("Inferred Ninja flag order unavailable for " + rule +
+           ", ignoring unreferenced bindings");
+    }
+    for (const auto &key : known ? found->second : local.order_)
     {
       if (const auto it = local.values_.find(key); it != local.values_.end())
       {
@@ -801,6 +850,10 @@ void Reader::Ninja(const Path &p_path)
             entry.starts_with("subninja "))
         {
           Warn("Skipped included Ninja graph");
+        }
+        if (!entry.empty() && entry.front() != ' ' && entry.front() != '\t')
+        {
+          common.Set(entry);
         }
         readRule(Ref(entry).trim());
       }
