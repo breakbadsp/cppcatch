@@ -68,6 +68,66 @@ def check_cli(directory):
     assert json.loads(invalid.stdout)["parse_error"] and "error:" in invalid.stderr
 
 
+def check_passive(directory):
+    source = directory / "reader.cpp"
+    other = directory / "other.cpp"
+    other.write_text("int Read(); int Caller() { return Read(); }\n")
+    source.write_text("""#include "cop_config.hpp"
+#include <cop_feature.hpp>
+#include "cop_config.hpp"
+int Read() {
+  int *p = new int{4};
+  delete p;
+#ifdef COP_FIXED
+  return 4;
+#else
+  return *p;
+#endif
+}
+""")
+    paths = [directory / name for name in ("reader.o", "reader.d", "reader.dia", "reader.json")]
+    for path in paths:
+        path.write_text("untouched")
+    fragments = directory / "fragments"
+    outputs = ["-c", "-o", str(paths[0]), "-MMD", "-MF", str(paths[1]),
+               "--serialize-diagnostics", str(paths[2]), "-MJ", str(paths[3]),
+               "-gen-cdb-fragment-path", str(fragments)]
+    db = [{"file": str(source), "directory": str(directory),
+           "arguments": ["/not-installed/c++", "-std=c++20", *outputs, str(source)]}]
+    (directory / "compile_commands.json").write_text(json.dumps(db))
+    result = run("-p", directory, source, expected=2)
+    assert "CC001" in result.stdout and "1 partial" in result.stdout, result
+    assert "cop_config.hpp" in result.stderr and "cop_feature.hpp" in result.stderr
+    result = run("--json", other, source, "--", "-std=c++20", *outputs, expected=2)
+    report = json.loads(result.stdout)
+    assert report["parse_error"] and report["findings"][0]["rule"] == "CC001", report
+    assert report["missing_headers"] == [
+        {"source": str(source), "header": f} for f in ("cop_config.hpp", "cop_feature.hpp")]
+    assert {f["name"]: f["status"] for f in report["functions"]} == {
+        "Read": "partial", "Caller": "partial"}
+    include = directory / "include"
+    include.mkdir()
+    (include / "cop_config.hpp").write_text("#define COP_FIXED 1\n")
+    (include / "cop_feature.hpp").write_text("")
+    clean = run("--json", "-p", directory, "--extra-arg=-I" + str(include), source)
+    full = json.loads(clean.stdout)
+    assert not full["parse_error"] and not full["findings"] and "missing_headers" not in full
+    assert full["functions"][0]["status"] == "complete"
+    run(source, "--", "-I" + str(include), "-MJ" + str(paths[3]))
+    assert all(p.read_text() == "untouched" for p in paths) and not fragments.exists()
+    (include / "module.modulemap").write_text('module Feature { header "cop_feature.hpp" export * }')
+    cache = directory / "cache"
+    modules = run("--json", source, "--", "-I" + str(include), "-fmodules", "-fimplicit-module-maps",
+                  "-fmodules-cache-path=" + str(cache), expected=2)
+    assert json.loads(modules.stdout)["parse_error"] and "Feature" in modules.stderr
+    assert not cache.exists()
+    source.write_text('#include "unknown.hpp"\nUnknownType Read();\nint Local() { return 1; }\n')
+    failed = run("--json", source, other, "--", "-std=c++20", expected=2)
+    assert "UnknownType" in failed.stderr and "unknown.hpp" in failed.stderr
+    parsed = json.loads(failed.stdout)
+    assert parsed["parse_error"] and [f["name"] for f in parsed["functions"]] == ["Caller"]
+
+
 def check_vector_reference(directory):
     # The use is in the shared helper. The acquisition note must identify
     # the one caller whose argument becomes stale.
@@ -508,6 +568,7 @@ check_suite(fixtures)
 check_suite(fixtures.with_name("extensions.cpp"))
 with tempfile.TemporaryDirectory() as temp:
     check_cli(Path(temp))
+    check_passive(Path(temp))
     check_vector_reference(Path(temp))
     check_return_trace(Path(temp))
     check_retained_slot(Path(temp))

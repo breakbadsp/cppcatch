@@ -584,10 +584,15 @@ void Evidence::Finish(Object &p_report, const std::string &p_focus, bool p_heade
   }
   p_report["schema"] = "cppcatch.evidence.v1";
   p_report["focus"] = p_focus;
+  Array limits;
+  if (p_report.getArray("missing_headers"))
+  {
+    incomplete_ = true;
+    limits.push_back("Missing headers can change declarations and conditional compilation");
+  }
   p_report["provenance"] = Object{{"files", std::move(files)},
                                   {"arguments_sha256", Digest(args)},
                                   {"incomplete", incomplete_ || files_.empty()}};
-  Array limits;
   if (const auto *roots = p_report.getArray("functions"); !roots || roots->empty())
   {
     limits.push_back("No matching analysis roots");

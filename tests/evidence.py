@@ -12,7 +12,7 @@ tests = Path(__file__).resolve().parent
 
 usage = subprocess.check_output([binary, "--help"], text=True)
 for term in ("--focus=Dispatch", "Function::local", "file:line", "compile_commands.json",
-             "evidence_diff.py", "Exit codes", "truncation"):
+             "evidence_diff.py", "Exit codes", "truncation", "missing_headers", "-Iinclude"):
     assert term in usage, term
 
 
@@ -385,6 +385,27 @@ void Instantiate() { Helper(1); Helper(1.0); }
     after.write_text(json.dumps(helpers))
     delta = json.loads(subprocess.check_output([sys.executable, diff, after, after], timeout=10))
     assert delta["status"] == "unchanged", delta
+
+    app.write_text("""#include "cop_missing.hpp"
+#include <thread>
+int Local() { return 4; }
+void Joined() {
+  int x{};
+  std::thread worker([&] { ++x; });
+  worker.join();
+}
+""")
+    recovered = run("--evidence", app, "--", "-std=c++20", expected=2)
+    assert recovered["parse_error"] and recovered["provenance"]["incomplete"]
+    assert recovered["missing_headers"] == [{"source": str(app), "header": "cop_missing.hpp"}]
+    assert recovered["limits"] and named(recovered, "Local")["status"] == "partial"
+    joined_memory = named(recovered, "Joined")
+    assert joined_memory["status"] == "skipped" and "missing headers in analysis inputs" in joined_memory["reasons"]
+    race = next(r for r in recovered["race_coverage"] if r["name"] == "Joined")
+    assert race["status"] == "unsupported" and "missing headers" in race["reason"], race
+    after.write_text(json.dumps(recovered))
+    delta = json.loads(subprocess.check_output([sys.executable, diff, after, after], timeout=10))
+    assert delta["status"] == "incomplete", delta
 
 races = analyze(tests / "races.cpp", expected=1)
 by_name = {r["name"]: r for r in races["race_coverage"]}

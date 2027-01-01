@@ -6,9 +6,35 @@ CppCatch is an experimental static memory and data race analyzer for C++. It use
 parsing and type resolution. Its own control flow, memory model and path explorer
 track an allocation across raw aliases, unique moves and shared ownership.
 A separate pass checks overlapping accesses in recognized thread launches.
-Neither pass needs to run the analyzed program.
+CppCatch reads saved source files. It does not build, link or run the target.
 
-## Build and run
+## Analyze a project without building it
+
+With CppCatch installed, pass the source files and any include directories or
+preprocessor definitions they need. All arguments after `--` configure Clang's
+parser. A trailing `--` alone uses default flags and skips compilation database
+lookup. If you have a `compile_commands.json`, `-p` reads the flags from its
+directory without running the listed build commands.
+
+```sh
+cppcatch src/app.cpp --
+cppcatch --json src/app.cpp src/factory.cpp -- -std=c++20 -Iinclude -DFEATURE=1
+cppcatch -p build --extra-arg=-I/path/to/generated --json src/app.cpp
+```
+
+Clang needs declarations and macros to resolve types, overloads and ownership.
+When an included header is missing, CppCatch names it on stderr and continues
+parsing. If the remaining source parses, you still get findings. A missing
+type or another syntax error can prevent analysis of that source file. Other
+input files are still checked.
+
+Treat the whole run as provisional because a missing header can change code in
+a callee. Exit code 2 and JSON `parse_error: true` signal incomplete input.
+`missing_headers` lists each affected source and header. Supply the missing
+include directories with `-I` and rerun before trusting a clean result.
+`--headers` selects additional definitions to analyze. It does not set search paths.
+
+## Build CppCatch from source
 
 The tested configuration uses Clang and LLVM 23 with development headers,
 libclang-cpp, a C++23 standard library, CMake 3.25+, Ninja and Python 3.11+ for tests.
@@ -20,18 +46,15 @@ ctest --test-dir build --output-on-failure
 build/cppcatch tests/cases.cpp -- -std=c++20
 ```
 
-The final command analyzes deliberately buggy fixtures and exits 1. For a project
-with a compilation database, pass the build directory and the source files.
+The final command analyzes deliberately buggy fixtures and exits 1.
 
-```sh
-build/cppcatch -p build --json src/engine.cpp
-```
+## Project analysis
 
 Name several source files in one command to follow calls, globals and fields
 between them. Supply the definitions to resolve calls. Missing or ambiguous
 definitions can prevent a verdict.
 
-For named C++20 modules, build the project first with a matching Clang version.
+Named C++20 modules need existing module files from a matching Clang version.
 Use a compilation database with the module file paths for each importing unit.
 Include the interface, implementation and client together, in any order.
 
