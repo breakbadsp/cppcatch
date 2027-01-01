@@ -28,7 +28,7 @@ right within each row. Pass a specific file to override that choice.
 | Metadata | What CppCatch reads |
 | --- | --- |
 | `compile_commands.json`, `build/compile_commands.json` | Per-file working directories and selected parser flags. Prefer this for configured builds. |
-| `compile_flags.txt` | One argument per line, applied to C and C++ sources under the directory. |
+| `compile_flags.txt` | One argument per line. Use the source directory relative to the root as the module name, e.g. `orders/src` or `.`. |
 | `build.ninja`, `build/build.ninja` | Object edges with literal source paths and common flag bindings, including CMake-generated `FLAGS`, `DEFINES` and `INCLUDES`. |
 | `CMakeLists.txt` | Literal targets, source lists, simple variables, include directories, definitions, compile options and C++ standard. |
 | `GNUmakefile`, `makefile`, `Makefile`, `modules.mk` | Includes, assignments, module source lists, flags, simple wildcards and literal prerequisites. |

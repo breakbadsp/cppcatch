@@ -156,3 +156,55 @@ build CMakeFiles/worker.dir/worker.cpp.o: CXX ../src/worker.cpp
         assert not report(*opts, "--json", "--module", "app", *extra)["parse_error"]
     db.write_text("invalid")
     assert config(*opts, expected=2)["incomplete"]
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder).resolve()
+    for part in ("one", "two"):
+        directory = root / part / "src"
+        directory.mkdir(parents=True)
+        (directory / "helper.cpp").write_text("int Value(){return 3;}\n")
+    (root / "compile_flags.txt").write_text("-std=c++20\n")
+    assert config(*opts, "--module", "src", expected=2)["source_count"] == 0
+    assert config(*opts, "--module", "one/src")["source_count"] == 1
+    (root / "Makefile").write_text("""DIR := one
+Direct_SRCS := main.c
+Direct_SRCS += $(DIR)/src/helper.cpp
+Lazy_SRCS = $(DIR)/src/helper.cpp
+DIR := two
+""")
+    (root / "main.c").write_text("""#if defined(CXX_ONLY) || !defined(C_ONLY) || __STDC_VERSION__ != 201112L
+#error wrong C flags
+#endif
+int C(void) { return 1; }
+""")
+    (root / "one/src/helper.cpp").write_text("""#if defined(C_ONLY) || !defined(CXX_ONLY) || __cplusplus < 202002L
+#error wrong C++ flags
+#endif
+int CPP() { return 2; }
+""")
+    direct = config("--makefile", "Makefile", "--module", "Direct")
+    assert [Path(item["file"]).relative_to(root).as_posix() for item in direct["files"]] == [
+        "main.c", "one/src/helper.cpp"]
+    assert config("--makefile", "Makefile", "--module", "Lazy")["files"][0]["file"].endswith("two/src/helper.cpp")
+    (root / "CMakeLists.txt").write_text("""project(Mixed C CXX)
+set(CMAKE_C_FLAGS "-DC_ONLY")
+set(CMAKE_CXX_FLAGS "-DCXX_ONLY")
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 20)
+set(src one/src/helper.cpp)
+set(saved ${src})
+set(src two/src/helper.cpp)
+add_library(${PROJECT_NAME} main.c ${saved})
+""")
+    mixed = report("--project", "CMakeLists.txt", "--json")
+    assert {fn["name"] for fn in mixed["functions"]} == {"CPP", "C"}
+    assert not mixed["parse_error"]
+    (root / "build.ninja").write_text("""FLAGS = -DOLD
+rule cc
+  command = c++ $FLAGS -c $in -o $out
+build one.o: cc one/src/helper.cpp
+  FLAGS = -DNEW
+build two.o: cc two/src/helper.cpp
+""")
+    rows = config("--project", "build.ninja")["files"]
+    assert [row["flags"] for row in rows] == [["-DNEW"], ["-DOLD"]]

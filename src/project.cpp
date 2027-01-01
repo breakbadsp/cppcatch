@@ -80,6 +80,7 @@ private:
   Path base_;
   Variables vars_;
   std::set<Path> visited_;
+  std::set<std::string> immediate_;
   Strings rules_;
   size_t expanded_{};
 
@@ -328,11 +329,21 @@ void Reader::MakeFile(const Path &p_file, unsigned p_depth)
       }
       if (op == '+')
       {
-        vars_[name] += " " + right.trim().str();
+        vars_[name] +=
+            " " + (immediate_.contains(name) ? Expand(right.trim()) : right.trim().str());
       }
       else
       {
-        vars_[name] = op == ':' ? Expand(right.trim()) : right.trim().str();
+        if (op == ':')
+        {
+          immediate_.insert(name);
+          vars_[name] = Expand(right.trim());
+        }
+        else
+        {
+          immediate_.erase(name);
+          vars_[name] = right.trim().str();
+        }
       }
     }
     else if (line.contains(':'))
@@ -477,7 +488,7 @@ void Reader::CMake(const Path &p_path)
 {
   vars_["CMAKE_CURRENT_SOURCE_DIR"] = vars_["CMAKE_SOURCE_DIR"] = base_.string();
   vars_["PROJECT_SOURCE_DIR"] = base_.string();
-  std::map<std::string, Strings> sources, flags;
+  std::map<std::string, Strings> sources, flags, cFlags, cxxFlags;
   std::string statement;
   unsigned conditional = 0;
   for (const auto &row : Lines(p_path, 0))
@@ -523,8 +534,9 @@ void Reader::CMake(const Path &p_path)
     {
       Warn("Unexpanded CMake command " + op);
     }
-    if (!create && !includes && !definitions && op != "set" && op != "target_compile_features" &&
-        op != "add_compile_options" && op != "target_compile_options" && op != "add_definitions")
+    if (!create && !includes && !definitions && op != "set" && op != "project" &&
+        op != "target_compile_features" && op != "add_compile_options" &&
+        op != "target_compile_options" && op != "add_definitions")
     {
       continue;
     }
@@ -539,24 +551,35 @@ void Reader::CMake(const Path &p_path)
     {
       continue;
     }
-    const auto target = words.front();
+    const auto target = Expand(words.front());
+    if (op == "project")
+    {
+      vars_["PROJECT_NAME"] = target;
+      continue;
+    }
     if (op == "set")
     {
       std::string value;
       for (size_t i = 1; i < words.size(); ++i)
       {
-        value += " " + words[i];
+        value += " " + Expand(words[i]);
       }
+      // CMake evaluates the right hand side before replacing the previous binding.
       vars_[target] = Ref(value).trim().str();
-      if (target == "CMAKE_CXX_FLAGS" || target == "CMAKE_C_FLAGS")
-      {
-        Append(flags[""], Words(Expand(vars_[target])));
-      }
-      if (target == "CMAKE_CXX_STANDARD")
-      {
-        flags[""].push_back("-std=c++" + Expand(vars_[target]));
-      }
       continue;
+    }
+    if (op == "add_library" || op == "add_executable")
+    {
+      for (const auto &lang : {std::string("C"), std::string("CXX")})
+      {
+        auto &args = lang == "C" ? cFlags[target] : cxxFlags[target];
+        const auto prefix = "CMAKE_" + lang;
+        const auto standard = vars_.find(prefix + "_STANDARD");
+        if (standard != vars_.end() && !standard->second.empty())
+        {
+          args.push_back(std::string(lang == "C" ? "-std=c" : "-std=c++") + standard->second);
+        }
+      }
     }
     if (words.size() > 1 && (words[1] == "ALIAS" || words[1] == "IMPORTED"))
     {
@@ -615,7 +638,11 @@ void Reader::CMake(const Path &p_path)
         }
         else if (item.starts_with("cxx_std_"))
         {
-          args.push_back("-std=c++" + item.substr(8));
+          cxxFlags[target].push_back("-std=c++" + item.substr(8));
+        }
+        else if (item.starts_with("c_std_"))
+        {
+          cFlags[target].push_back("-std=c" + item.substr(6));
         }
         else
         {
@@ -626,11 +653,14 @@ void Reader::CMake(const Path &p_path)
   }
   for (const auto &[target, files] : sources)
   {
-    auto args = flags[""];
-    Append(args, flags[target]);
     for (const auto &file : files)
     {
-      inputs_.push_back({base_ / file, base_, target, args});
+      const bool c = Path(file).extension() == ".c";
+      auto args = Words(vars_[c ? "CMAKE_C_FLAGS" : "CMAKE_CXX_FLAGS"]);
+      Append(args, c ? cFlags[target] : cxxFlags[target]);
+      Append(args, flags[""]);
+      Append(args, flags[target]);
+      inputs_.push_back({base_ / file, base_, target, std::move(args)});
     }
   }
 }
@@ -638,12 +668,22 @@ void Reader::CMake(const Path &p_path)
 void Reader::Ninja(const Path &p_path)
 {
   std::optional<Input> edge;
-  Strings common;
+  Variables common, local;
   bool rule = false;
   const auto flush = [&]()
   {
     if (edge)
     {
+      for (const auto &[key, value] : local)
+      {
+        const auto name = Ref(key).lower();
+        if (name == "flags" || name == "defines" || name == "includes" || name == "args" ||
+            (name == "cflags" && edge->file_.extension() == ".c") ||
+            (name == "cxxflags" && edge->file_.extension() != ".c"))
+        {
+          Append(edge->args_, Words(Expand(value)));
+        }
+      }
       inputs_.push_back(std::move(*edge));
       edge.reset();
     }
@@ -666,11 +706,9 @@ void Reader::Ninja(const Path &p_path)
       if (!line.consume_front("build "))
       {
         const auto [key, value] = line.split('=');
-        const auto name = key.trim().lower();
-        if (name == "flags" || name == "defines" || name == "includes" || name == "cflags" ||
-            name == "cxxflags" || name == "args")
+        if (line.contains('='))
         {
-          Append(common, Words(Expand(value)));
+          common[key.trim().str()] = value.trim().str();
         }
         continue;
       }
@@ -685,7 +723,8 @@ void Reader::Ninja(const Path &p_path)
         Warn("Unresolved Ninja input for " + out.str());
         continue;
       }
-      edge = Input{base_ / parts[1], base_, Module(out), common};
+      local = common;
+      edge = Input{base_ / parts[1], base_, Module(out), {}};
     }
     else if (rule && line.starts_with("command") &&
              (line.contains(" -D") || line.contains(" -I") || line.contains(" -std=")))
@@ -695,12 +734,7 @@ void Reader::Ninja(const Path &p_path)
     else if (edge)
     {
       const auto [key, value] = line.split('=');
-      const auto name = key.trim().lower();
-      if (name == "flags" || name == "defines" || name == "includes" || name == "cflags" ||
-          name == "cxxflags" || name == "args")
-      {
-        Append(edge->args_, Words(Expand(value)));
-      }
+      local[key.trim().str()] = value.trim().str();
     }
   }
   flush();
@@ -756,7 +790,9 @@ void Reader::Tree(const Strings &p_flags)
     }
     if (Source(it->path()) && Regular(it->path()))
     {
-      inputs_.push_back({it->path(), base_, it->path().parent_path().filename().string(), p_flags});
+      const auto folder = it->path().parent_path();
+      const auto module = folder == base_ ? "." : folder.lexically_relative(base_).generic_string();
+      inputs_.push_back({it->path(), base_, module, p_flags});
     }
   }
   if (err)
